@@ -27,6 +27,68 @@ def thread_title(content, conversation_id):
     return title or f"Antigravity Session {conversation_id[:8]}"
 
 
+def transcript_steps(path):
+    with open(path, encoding="utf-8") as transcript:
+        for line in transcript:
+            try:
+                step = json.loads(line)
+            except ValueError:
+                continue
+            if isinstance(step, dict):
+                yield step
+
+
+def transcript_step_key(step):
+    return step.get("step_index"), step.get("created_at"), step.get("source"), step.get("type")
+
+
+def transcript_messages(path):
+    messages = []
+    clipped = {}
+    for step in transcript_steps(path):
+        content = step.get("content")
+        if not isinstance(content, str):
+            continue
+        if step.get("source") == "USER_EXPLICIT":
+            role = "user"
+        elif step.get("source") == "MODEL" and step.get("type") == "PLANNER_RESPONSE":
+            role = "assistant"
+        else:
+            continue
+
+        if "content" in (step.get("truncated_fields") or ()) and isinstance(step.get("step_index"), int):
+            clipped[transcript_step_key(step)] = len(messages)
+        messages.append({"role": role, "content": content})
+
+    clipped_first_message = None
+    if not clipped:
+        return messages, clipped_first_message
+
+    try:
+        for step in transcript_steps(Path(path).with_name("transcript_full.jsonl")):
+            key = transcript_step_key(step)
+            index = clipped.get(key)
+            original = step.get("content")
+            if index is None or not isinstance(original, str) or "content" in (step.get("truncated_fields") or ()):
+                continue
+            message = messages[index]
+            head, *tail = re.split(r"\n<truncated \d+ bytes>\n", message["content"], maxsplit=1)
+            after = tail[0] if tail else ""
+            # The sibling can lag behind the log given to the hook. Verify both visible fragments.
+            if not original.startswith(head) or not original.endswith(after) or len(original) <= len(head) + len(after):
+                continue
+            if index == 0:
+                clipped_first_message = message
+            messages[index] = {**message, "content": original}
+            del clipped[key]
+            if not clipped:
+                break
+    except (OSError, UnicodeError):
+        pass
+
+    return messages, clipped_first_message
+
+
 def main():
     hook_input = nmem_shared.read_hook_input()
     conversation_id = hook_input.get("conversationId")
@@ -67,6 +129,7 @@ def capture(hook_input, conversation_id, transcript_path, artifact_directory_pat
         delays = (0.0, 0.5, 1.0)
         success = False
         messages = []
+        clipped_first_message = None
         title = f"Antigravity Session {conversation_id[:8]}"
 
         for delay in delays:
@@ -77,26 +140,8 @@ def capture(hook_input, conversation_id, transcript_path, artifact_directory_pat
                 continue
 
             try:
-                current_messages = []
-                with open(transcript_path, encoding="utf-8") as f:
-                    for line in f:
-                        line = line.strip()
-                        if not line:
-                            continue
-                        try:
-                            step = json.loads(line)
-                            source = step.get("source")
-                            content = step.get("content")
-                            step_type = step.get("type")
-
-                            if source == "USER_EXPLICIT" and isinstance(content, str):
-                                current_messages.append({"role": "user", "content": content})
-                            elif source == "MODEL" and step_type == "PLANNER_RESPONSE" and isinstance(content, str):
-                                current_messages.append({"role": "assistant", "content": content})
-                        except Exception:
-                            pass
-                messages = current_messages
-            except Exception:
+                messages, clipped_first_message = transcript_messages(transcript_path)
+            except (OSError, UnicodeError):
                 pass
 
             if not messages:
@@ -108,6 +153,16 @@ def capture(hook_input, conversation_id, transcript_path, artifact_directory_pat
             success, stop_retrying = nmem_shared.sync_thread_capture(
                 conversation_id, title, messages, space, host_agent_id
             )
+            if (
+                not success
+                and clipped_first_message
+                and nmem_shared.get_last_sync_failure_reason() == "divergent_history"
+            ):
+                # Older captures may already have saved this clipped prompt. Use it only as the original anchor.
+                messages[0] = clipped_first_message
+                success, stop_retrying = nmem_shared.sync_thread_capture(
+                    conversation_id, title, messages, space, host_agent_id
+                )
             if success or stop_retrying:
                 break
 

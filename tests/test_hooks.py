@@ -985,32 +985,48 @@ def test_session_end_thread_title(content, expected):
     assert session_end.thread_title(content, "123456789") == expected
 
 
-@patch("nmem_shared.http_request")
-@patch("nmem_shared.read_hook_input")
-@patch("nmem_shared.save_unsynced_session")
-@patch("nmem_shared.resolve_space")
-@patch("sys.stdout.write")
-@patch("os.path.exists")
-@patch(
-    "builtins.open",
-    new_callable=mock_open,
-    read_data='{"source":"USER_EXPLICIT","type":"USER_INPUT","content":"<USER_REQUEST>Test request</USER_REQUEST>"}\n{"source":"MODEL","type":"PLANNER_RESPONSE","content":"Hello world!"}\n',
+@pytest.mark.parametrize(
+    "full_log", [None, "matching", "stale"], ids=["standard", "full-content", "stale-full-content"]
 )
-def test_session_end_captures_transcript(
-    mock_file, mock_exists, mock_stdout, mock_space, mock_save, mock_input, mock_http
-):
-    mock_input.return_value = {
+def test_session_end_captures_transcript(tmp_path, full_log):
+    transcript = tmp_path / "transcript.jsonl"
+    user_input = {
+        "source": "USER_EXPLICIT",
+        "type": "USER_INPUT",
+        "content": "<USER_REQUEST>Test request</USER_REQUEST>",
+    }
+    response = {
+        "step_index": 1,
+        "source": "MODEL",
+        "type": "PLANNER_RESPONSE",
+        "created_at": "2026-11-30T03:00:00Z",
+        "content": "Audit results.\n<truncated 54 bytes>\nEnd of report.",
+        "truncated_fields": ["content"],
+    }
+    transcript.write_text("\n".join(map(json.dumps, [user_input, response])), encoding="utf-8")
+    report = response["content"]
+    if full_log is not None:
+        original = "Audit results. The complete report includes the run evidence. End of report."
+        if full_log == "matching":
+            report = original
+        else:
+            original = original.replace("End of report.", "This earlier copy has a different ending.")
+        full_response = {**response, "content": original}
+        full_response.pop("truncated_fields")
+        transcript.with_name("transcript_full.jsonl").write_text(json.dumps(full_response), encoding="utf-8")
+    hook_input = {
         "conversationId": "conv-12345",
-        "transcriptPath": "/path/to/transcript.jsonl",
+        "transcriptPath": str(transcript),
         "fullyIdle": True,
     }
-    mock_exists.return_value = True
-    mock_space.return_value = "default"
-    mock_http.side_effect = [{"id": "conv-12345", "messages": []}, {"status": "ok"}]
-
-    with patch.object(sys, "argv", ["session-end.py"]):
+    with (
+        patch("nmem_shared.read_hook_input", return_value=hook_input),
+        patch("nmem_shared.resolve_space", return_value="default"),
+        patch("nmem_shared.sync_thread_capture", return_value=(True, True)) as sync,
+    ):
         session_end.main()
-        assert mock_http.call_count >= 2
+    messages = sync.call_args.args[2]
+    assert messages == [{"role": "user", "content": user_input["content"]}, {"role": "assistant", "content": report}]
 
 
 @patch("nmem_shared.http_request")
@@ -1048,23 +1064,45 @@ def test_session_end_offline_fallback(
 @patch("nmem_shared.run_nmem_command")
 @patch("nmem_shared.http_request")
 @patch("nmem_shared.resolve_space", return_value="default")
+@pytest.mark.parametrize("older_capture", [False, True], ids=["ordinary-prefix", "clipped-first-message"])
 def test_session_end_reconciles_existing_thread_prefix(
-    mock_space, mock_http, mock_run, mock_unreachable, mock_learnings, mock_save, tmp_path
+    mock_space, mock_http, mock_run, mock_unreachable, mock_learnings, mock_save, tmp_path, older_capture
 ):
     # Only the unsent tail goes to an existing thread; the whole transcript must not be appended again.
     transcript = tmp_path / "transcript.jsonl"
-    transcript.write_text(
-        '{"source":"USER_EXPLICIT","type":"USER_INPUT","content":"Save this"}\n'
-        '{"source":"MODEL","type":"PLANNER_RESPONSE","content":"Saved."}\n',
-        encoding="utf-8",
-    )
+    prompt = {"step_index": 0, "source": "USER_EXPLICIT", "type": "USER_INPUT", "content": "Save this"}
+    response = {"step_index": 1, "source": "MODEL", "type": "PLANNER_RESPONSE", "content": "Saved."}
+    appended = "Saved."
+    if older_capture:
+        prompt["content"] = "Save this.\n<truncated 52 bytes>\nEnd of request."
+        prompt["truncated_fields"] = ["content"]
+        response["content"] = "Saved.\n<truncated 44 bytes>\nEnd of response."
+        response["truncated_fields"] = ["content"]
+        appended = "Saved. The response includes the complete explanation about the change. End of response."
+        full_steps = [
+            {
+                **prompt,
+                "content": "Save this. The full request contains additional details about an earlier run. End of request.",
+            },
+            {**response, "content": appended},
+        ]
+        for step in full_steps:
+            step.pop("truncated_fields")
+        transcript.with_name("transcript_full.jsonl").write_text(
+            "\n".join(map(json.dumps, full_steps)), encoding="utf-8"
+        )
+    transcript.write_text("\n".join(map(json.dumps, [prompt, response])), encoding="utf-8")
+    archived_prompt = {"role": "user", "content": prompt["content"]}
+    new_message = {"role": "assistant", "content": appended}
+    server_prefix = {"id": "conv-prefix", "messages": [archived_prompt]}
     mock_http.side_effect = [
-        {"id": "conv-prefix", "messages": [{"role": "user", "content": "Save this"}]},
+        *([server_prefix] if older_capture else []),
+        server_prefix,
         {"status": "ok"},
         {
             "id": "conv-prefix",
             "space_id": "default",
-            "messages": [{"role": "user", "content": "Save this"}, {"role": "assistant", "content": "Saved."}],
+            "messages": [archived_prompt, new_message],
         },
     ]
     hook_input = {"conversationId": "conv-prefix", "transcriptPath": str(transcript), "fullyIdle": True}
@@ -1075,16 +1113,15 @@ def test_session_end_reconciles_existing_thread_prefix(
     ):
         session_end.main()
 
-    assert mock_http.call_count == 3
-    assert mock_http.call_args_list[1].args[0] == "/threads/conv-prefix/append"
-    payload = mock_http.call_args_list[1].kwargs["payload"]
+    writes = [call for call in mock_http.call_args_list if call.kwargs.get("method") == "POST"]
+    assert len(writes) == 1
+    assert writes[0].args[0] == "/threads/conv-prefix/append"
+    payload = writes[0].kwargs["payload"]
     assert payload["expected_message_count"] == 1
-    assert payload["idempotency_key"] == nmem_shared.build_append_idempotency_key(
-        "conv-prefix", 1, [{"role": "assistant", "content": "Saved."}]
-    )
+    assert payload["idempotency_key"] == nmem_shared.build_append_idempotency_key("conv-prefix", 1, [new_message])
     assert payload["space_id"] == "default"
     assert "space" not in payload
-    assert payload["messages"] == [{"role": "assistant", "content": "Saved."}]
+    assert payload["messages"] == [new_message]
     mock_run.assert_not_called()
     mock_save.assert_not_called()
 
