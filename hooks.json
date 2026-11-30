@@ -65,7 +65,7 @@
       {
         "type": "command",
         "command": "python3 hooks/nmem_entrypoint.py bridge-notice || python hooks/nmem_entrypoint.py bridge-notice || echo {}",
-        "timeout": 2
+        "timeout": 5
       }
     ]
   }
