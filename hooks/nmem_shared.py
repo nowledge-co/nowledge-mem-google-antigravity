@@ -1608,7 +1608,13 @@ def _messages_fingerprint(messages: list) -> str:
 
 
 def save_unsynced_session(
-    conv_id: str, messages: list, title: str, space: str | None, host_agent_id: str | None
+    conv_id: str,
+    messages: list,
+    title: str,
+    space: str | None,
+    host_agent_id: str | None,
+    *,
+    truncated_contents: dict[str, str] | None = None,
 ) -> None:
     """Save a failed session to the unsynced queue file."""
     if not messages:
@@ -1639,13 +1645,15 @@ def save_unsynced_session(
                 "host_agent_id": host_agent_id,
                 "content_fingerprint": fingerprint,
             }
+            if truncated_contents:
+                entry["truncated_contents"] = truncated_contents
             # Preserve existing retry/backoff state when re-queuing the exact same snapshot.
             if isinstance(existing, dict) and existing.get("space") == space:
                 existing_fp = existing.get("content_fingerprint")
                 same_snapshot = existing_fp == fingerprint or (
                     existing_fp is None and existing.get("messages") == messages
                 )
-                if same_snapshot:
+                if same_snapshot and existing.get("truncated_contents") == entry.get("truncated_contents"):
                     for field in ("retry_count", "next_retry_at", "first_failed_at", "last_failed_at", "last_error"):
                         if field in existing:
                             entry[field] = existing[field]
@@ -1829,6 +1837,16 @@ def _message_role_content(msg: dict) -> tuple[str | None, str | None]:
     role = msg.get("role") if msg.get("role") is not None else msg.get("sender")
     content = msg.get("content") if msg.get("content") is not None else msg.get("text")
     return role, content
+
+
+def matches_truncated_content(full: str, truncated: str) -> bool:
+    if full == truncated:
+        return False
+    fragments = re.split(r"\n<truncated \d+ bytes>\n", truncated, maxsplit=1)
+    if len(fragments) != 2:
+        return False
+    head, tail = fragments
+    return bool(head or tail) and len(full) > len(head) + len(tail) and full.startswith(head) and full.endswith(tail)
 
 
 def _thread_write_timeout(messages: list[dict], base_timeout: float = THREAD_SYNC_WRITE_TIMEOUT) -> float:
@@ -2025,6 +2043,22 @@ def _count_matching_prefix(rows: list, expected_messages: list[dict]) -> int:
     return matched
 
 
+def _preserve_stored_content(rows, messages, truncated_contents, offset=0):
+    """Keep verified full text and the exact legacy first row when they appear in a stored window."""
+    for index, row in enumerate(rows, start=offset):
+        truncated = truncated_contents.get(str(index))
+        if not isinstance(truncated, str) or not isinstance(row, dict):
+            continue
+        role, content = _message_role_content(messages[index])
+        stored_role, stored = _message_role_content(row)
+        if role != stored_role or not isinstance(stored, str) or stored == content:
+            continue
+        if (content == truncated and matches_truncated_content(stored, truncated)) or (
+            index == 0 and stored == truncated
+        ):
+            messages[index] = {**messages[index], "content": stored}
+
+
 def _verify_persisted_window(
     detail: dict | None,
     conv_id: str,
@@ -2060,7 +2094,7 @@ def _verify_persisted_window(
     return _count_matching_prefix(window_rows, expected_slice) == len(expected_slice)
 
 
-def _capture_prefix(detail, conv_id, messages, space):
+def _capture_prefix(detail, conv_id, messages, space, truncated_contents):
     """Count verified persisted messages, or return None on identity/scope/content conflict."""
     if not _is_http_ok(detail):
         return None
@@ -2075,10 +2109,11 @@ def _capture_prefix(detail, conv_id, messages, space):
     total = detail.get("total_messages", len(rows))
     if not isinstance(total, int) or total < len(rows) or len(rows) < min(total, len(messages)):
         return None
-    for old, new in zip(rows, messages):
-        if not isinstance(old, dict) or _message_role_content(old) != _message_role_content(new):
-            return None
-    return min(len(messages), len(rows))
+    overlap = min(len(messages), len(rows))
+    if truncated_contents:
+        _preserve_stored_content(rows[:overlap], messages, truncated_contents)
+    matched = _count_matching_prefix(rows, messages)
+    return matched if matched == overlap else None
 
 
 def _find_matched_count_with_checkpoint(
@@ -2088,6 +2123,7 @@ def _find_matched_count_with_checkpoint(
     total: int,
     initial_detail: dict,
     fetch_window,
+    truncated_contents: dict[str, str],
 ) -> tuple[int | None, dict | None, list[str] | None, str | None]:
     """Find the exact first differing index in `[0, min(total, len(messages)))`.
 
@@ -2117,6 +2153,8 @@ def _find_matched_count_with_checkpoint(
             tail_rows, tail_detail, err = fetch_window(tail_off, tail_w)
             if tail_rows is None:
                 return None, None, None, err
+            if truncated_contents:
+                _preserve_stored_content(tail_rows, messages, truncated_contents, tail_off)
             tail_matched = _count_matching_prefix(tail_rows, messages[tail_off:total])
             fetched_ids = _extract_row_ids(tail_rows)
             cp_ids = cp.get("tail_message_ids")
@@ -2133,6 +2171,10 @@ def _find_matched_count_with_checkpoint(
     tail_start = min_len - tail_w
     collected_tail_ids: list[str] | None = []
     last_detail: dict | None = None
+    last_truncated = -1
+    if truncated_contents:
+        last_truncated = next((index for index in reversed(range(min_len)) if str(index) in truncated_contents), -1)
+    first_mismatch = None
     offset = 0
     while offset < min_len:
         span = min(min_len - offset, THREAD_SYNC_TAIL_WINDOW)
@@ -2140,12 +2182,17 @@ def _find_matched_count_with_checkpoint(
         if page_rows is None:
             return None, None, None, err
         last_detail = page_detail
-        page_matched = _count_matching_prefix(page_rows, messages[offset : offset + span])
-        if page_matched < span:
-            matched = offset + page_matched
-            if matched == 0:
-                return 0, None, None, "divergent_history"
-            return matched, None, None, None
+        if truncated_contents:
+            _preserve_stored_content(page_rows, messages, truncated_contents, offset)
+        if first_mismatch is None:
+            page_matched = _count_matching_prefix(page_rows, messages[offset : offset + span])
+            if page_matched < span:
+                first_mismatch = offset + page_matched
+                if first_mismatch == 0:
+                    return 0, None, None, "divergent_history"
+        # A later page can still contain full text that must survive a tail rewrite.
+        if first_mismatch is not None and offset + span > last_truncated:
+            return first_mismatch, None, None, None
         if collected_tail_ids is not None and offset + span > tail_start:
             overlap_start = max(offset, tail_start) - offset
             for row in page_rows[overlap_start:]:
@@ -2167,7 +2214,8 @@ def _find_http_matched_count(
     messages: list[dict],
     space: str | None,
     total: int,
-    initial_detail: dict | None = None,
+    initial_detail: dict | None,
+    truncated_contents: dict[str, str],
 ) -> tuple[int | None, dict | None, list[str] | None, str | None]:
     """Find how many leading messages match the stored thread via HTTP using checkpoint or bounded pagination."""
 
@@ -2199,7 +2247,9 @@ def _find_http_matched_count(
             return None, None, "http_read_failed"
         return sliced, res, None
 
-    return _find_matched_count_with_checkpoint(conv_id, messages, space, total, initial_detail or {}, fetch_window)
+    return _find_matched_count_with_checkpoint(
+        conv_id, messages, space, total, initial_detail or {}, fetch_window, truncated_contents
+    )
 
 
 def _find_cli_matched_count(
@@ -2208,6 +2258,7 @@ def _find_cli_matched_count(
     space: str | None,
     total: int,
     initial_detail: dict,
+    truncated_contents: dict[str, str],
 ) -> tuple[int | None, dict | None, list[str] | None, str | None]:
     """Find how many leading messages match the stored thread via CLI using checkpoint or bounded pagination."""
 
@@ -2242,7 +2293,9 @@ def _find_cli_matched_count(
             return None, None, "cli_read_failed"
         return sliced, page_detail, None
 
-    return _find_matched_count_with_checkpoint(conv_id, messages, space, total, initial_detail, fetch_window)
+    return _find_matched_count_with_checkpoint(
+        conv_id, messages, space, total, initial_detail, fetch_window, truncated_contents
+    )
 
 
 def sync_thread_capture(
@@ -2251,6 +2304,8 @@ def sync_thread_capture(
     messages: list[dict],
     space: str | None = None,
     host_agent_id: str | None = None,
+    *,
+    truncated_contents: dict[str, str] | None = None,
 ) -> tuple[bool, bool]:
     """Synchronize a single thread via HTTP (with CLI fallback).
 
@@ -2263,6 +2318,10 @@ def sync_thread_capture(
     if is_backend_unreachable():
         _set_last_sync_failure_reason("backend_unreachable")
         return False, True
+
+    truncated_contents = truncated_contents if isinstance(truncated_contents, dict) else {}
+    if truncated_contents:
+        messages = list(messages)
 
     matched_count = 0
     http_handled = False
@@ -2346,13 +2405,15 @@ def sync_thread_capture(
             verified_detail: dict | None = check_res
             verified_tail_ids: list[str] | None = None
             if len(existing_msgs) >= min_len:
+                if truncated_contents:
+                    _preserve_stored_content(existing_msgs[:min_len], messages, truncated_contents)
                 matched_count = _count_matching_prefix(existing_msgs, messages)
                 if matched_count == len(messages) == total:
                     tail_w = min(total, THREAD_SYNC_TAIL_WINDOW)
                     verified_tail_ids = _extract_row_ids(existing_msgs[total - tail_w : total])
             else:
                 found_count, verified_detail, verified_tail_ids, find_err = _find_http_matched_count(
-                    lookup_endpoint, conv_id, messages, space, total, initial_detail=check_res
+                    lookup_endpoint, conv_id, messages, space, total, check_res, truncated_contents
                 )
                 if found_count is None:
                     _set_last_sync_failure_reason(find_err or "http_read_failed")
@@ -2495,7 +2556,7 @@ def sync_thread_capture(
         if result.returncode == 0:
             detail = json.loads(result.stdout)
             if len(messages) <= THREAD_SYNC_TAIL_WINDOW:
-                prefix = _capture_prefix(detail, conv_id, messages, space)
+                prefix = _capture_prefix(detail, conv_id, messages, space, truncated_contents)
                 if prefix is None:
                     _set_last_sync_failure_reason("cli_conflict")
                     return False, True
@@ -2525,7 +2586,7 @@ def sync_thread_capture(
                     thread_exists = True
                 else:
                     found_count, verified_detail, verified_tail_ids, find_err = _find_cli_matched_count(
-                        conv_id, messages, space, total, detail
+                        conv_id, messages, space, total, detail, truncated_contents
                     )
                     if found_count is None:
                         _set_last_sync_failure_reason(find_err or "cli_read_failed")
@@ -2639,7 +2700,14 @@ def retry_unsynced_sessions(*, now: float | None = None, ignore_backoff: bool = 
                     if data.get("connection_scope") != _spaces_cache_scope_id(connection):
                         continue
                     _set_last_sync_failure_reason(None)
-                    success, _ = sync_thread_capture(conv_id, title, messages, space, host_agent_id)
+                    success, _ = sync_thread_capture(
+                        conv_id,
+                        title,
+                        messages,
+                        space,
+                        host_agent_id,
+                        truncated_contents=data.get("truncated_contents"),
+                    )
                     failure_reason = get_last_sync_failure_reason() or (
                         "backend_unreachable" if is_backend_unreachable() else "sync_failed"
                     )

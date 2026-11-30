@@ -1058,72 +1058,84 @@ def test_session_end_offline_fallback(
         mock_save.assert_called_once()
 
 
-@patch("nmem_shared.save_unsynced_session")
 @patch("nmem_shared.sync_learnings_if_any")
-@patch("nmem_shared.is_backend_unreachable", return_value=False)
 @patch("nmem_shared.run_nmem_command")
 @patch("nmem_shared.http_request")
 @patch("nmem_shared.resolve_space", return_value="default")
-@pytest.mark.parametrize("older_capture", [False, True], ids=["ordinary-prefix", "clipped-first-message"])
+@pytest.mark.parametrize(
+    "scenario",
+    ["ordinary-prefix", "legacy-first", "legacy-first-offline", "missing-full-first", "missing-full-later"],
+)
 def test_session_end_reconciles_existing_thread_prefix(
-    mock_space, mock_http, mock_run, mock_unreachable, mock_learnings, mock_save, tmp_path, older_capture
+    mock_space, mock_http, mock_run, mock_learnings, tmp_path, scenario
 ):
     # Only the unsent tail goes to an existing thread; the whole transcript must not be appended again.
     transcript = tmp_path / "transcript.jsonl"
     prompt = {"step_index": 0, "source": "USER_EXPLICIT", "type": "USER_INPUT", "content": "Save this"}
     response = {"step_index": 1, "source": "MODEL", "type": "PLANNER_RESPONSE", "content": "Saved."}
-    appended = "Saved."
-    if older_capture:
-        prompt["content"] = "Save this.\n<truncated 52 bytes>\nEnd of request."
-        prompt["truncated_fields"] = ["content"]
-        response["content"] = "Saved.\n<truncated 44 bytes>\nEnd of response."
-        response["truncated_fields"] = ["content"]
-        appended = "Saved. The response includes the complete explanation about the change. End of response."
+    followup = {"step_index": 2, "source": "USER_EXPLICIT", "type": "USER_INPUT", "content": "Thanks"}
+    full_prompt = "Save this. The full request contains additional details about an earlier run. End of request."
+    full_response = "Saved. The response includes the complete explanation about the change. End of response."
+    if scenario in ("legacy-first", "legacy-first-offline", "missing-full-first"):
+        prompt.update({"content": "Save this.\n<truncated 52 bytes>\nEnd of request.", "truncated_fields": ["content"]})
+    if scenario in ("legacy-first", "legacy-first-offline", "missing-full-later"):
+        response.update({"content": "Saved.\n<truncated 44 bytes>\nEnd of response.", "truncated_fields": ["content"]})
+    if scenario.startswith("legacy"):
         full_steps = [
-            {
-                **prompt,
-                "content": "Save this. The full request contains additional details about an earlier run. End of request.",
-            },
-            {**response, "content": appended},
+            {**prompt, "content": full_prompt},
+            {**response, "content": full_response},
         ]
         for step in full_steps:
             step.pop("truncated_fields")
         transcript.with_name("transcript_full.jsonl").write_text(
             "\n".join(map(json.dumps, full_steps)), encoding="utf-8"
         )
-    transcript.write_text("\n".join(map(json.dumps, [prompt, response])), encoding="utf-8")
-    archived_prompt = {"role": "user", "content": prompt["content"]}
-    new_message = {"role": "assistant", "content": appended}
-    server_prefix = {"id": "conv-prefix", "messages": [archived_prompt]}
-    mock_http.side_effect = [
-        *([server_prefix] if older_capture else []),
-        server_prefix,
-        {"status": "ok"},
-        {
-            "id": "conv-prefix",
-            "space_id": "default",
-            "messages": [archived_prompt, new_message],
-        },
-    ]
+    archived = [{"role": "user", "content": full_prompt if scenario == "missing-full-first" else prompt["content"]}]
+    steps = [prompt, response]
+    new_message = {"role": "assistant", "content": full_response if scenario.startswith("legacy") else "Saved."}
+    if scenario == "missing-full-later":
+        archived.append({"role": "assistant", "content": full_response})
+        steps.append(followup)
+        new_message = {"role": "user", "content": "Thanks"}
+    transcript.write_text("\n".join(map(json.dumps, steps)), encoding="utf-8")
+    server_prefix = {"id": "conv-prefix", "space_id": "default", "messages": archived}
+
+    def fake_http(endpoint, method="GET", **kwargs):
+        if method == "POST":
+            return {"status": "ok"}
+        if "&limit=" in endpoint:
+            return {**server_prefix, "messages": [*archived, new_message]}
+        return server_prefix
+
+    mock_http.side_effect = fake_http
     hook_input = {"conversationId": "conv-prefix", "transcriptPath": str(transcript), "fullyIdle": True}
+    offline = scenario == "legacy-first-offline"
     with (
         patch("nmem_shared.read_hook_input", return_value=hook_input),
         patch("sys.stdout.write"),
         patch.object(sys, "argv", ["session-end.py"]),
+        patch("nmem_shared.is_backend_unreachable", side_effect=lambda: offline),
     ):
         session_end.main()
+        if offline:
+            assert nmem_shared.get_unsynced_sessions()
+            mock_http.assert_not_called()
+            offline = False
+            nmem_shared.retry_unsynced_sessions()
 
     writes = [call for call in mock_http.call_args_list if call.kwargs.get("method") == "POST"]
     assert len(writes) == 1
     assert writes[0].args[0] == "/threads/conv-prefix/append"
     payload = writes[0].kwargs["payload"]
-    assert payload["expected_message_count"] == 1
-    assert payload["idempotency_key"] == nmem_shared.build_append_idempotency_key("conv-prefix", 1, [new_message])
+    assert payload["expected_message_count"] == len(archived)
+    assert payload["idempotency_key"] == nmem_shared.build_append_idempotency_key(
+        "conv-prefix", len(archived), [new_message]
+    )
     assert payload["space_id"] == "default"
     assert "space" not in payload
     assert payload["messages"] == [new_message]
     mock_run.assert_not_called()
-    mock_save.assert_not_called()
+    assert not nmem_shared.get_unsynced_sessions()
 
 
 @pytest.mark.parametrize(
@@ -3041,10 +3053,18 @@ def test_pending_capture_replays_only_for_original_account(tmp_path, monkeypatch
     assert list(json.loads(path.read_text())) == ["legacy"]
 
 
-@pytest.mark.parametrize("changed", [False, True])
-def test_paginated_capture_requires_complete_prefix_and_honors_reconcile_refusal(changed):
+@pytest.mark.parametrize("changed_at", [None, 500, 10], ids=["match", "edit", "edit-before-truncated-row"])
+def test_paginated_capture_requires_complete_prefix_and_honors_reconcile_refusal(changed_at):
     rows = [{"role": "user", "content": str(i)} for i in range(501)]
-    local = [*rows[:-1], {"role": "user", "content": "changed"}] if changed else rows
+    local = list(rows)
+    truncated_contents = {}
+    if changed_at is not None:
+        local[changed_at] = {"role": "user", "content": "changed"}
+    if changed_at == 10:
+        rows[40] = {"role": "user", "content": "Full text saved in a previous capture."}
+        truncated = "Full text\n<truncated 16 bytes>\nprevious capture."
+        local[40] = {"role": "user", "content": truncated}
+        truncated_contents["40"] = truncated
 
     def fake_http(endpoint, method="GET", payload=None, **kwargs):
         if method == "GET":
@@ -3068,16 +3088,19 @@ def test_paginated_capture_requires_complete_prefix_and_honors_reconcile_refusal
         patch.object(nmem_shared, "is_backend_unreachable", return_value=False),
         patch.object(nmem_shared, "http_request", side_effect=fake_http) as request,
     ):
-        assert nmem_shared.sync_thread_capture("c", "Title", local, "project") == (not changed, True)
+        assert nmem_shared.sync_thread_capture(
+            "c", "Title", local, "project", truncated_contents=truncated_contents
+        ) == (changed_at is None, True)
     assert request.call_args_list[0].args == ("/threads/c?space_id=project&limit=0",)
     assert request.call_args_list[1].args == ("/threads/c?space_id=project&limit=32",)
-    # Full unknown prefix (501 rows) must be verified across bounded <=32 pages (16 pages + 1 limit=0 metadata GET).
-    get_calls = [c for c in request.call_args_list if c.kwargs.get("method") == "GET"]
-    assert len(get_calls) == 17
-    if changed:
+    if changed_at is not None:
         assert request.call_args.args == ("/threads/c/reconcile-tail",)
-        assert request.call_args.kwargs["payload"]["matched_count"] == 500
-        assert request.call_args.kwargs["payload"]["messages"] == [{"role": "user", "content": "changed"}]
+        payload = request.call_args.kwargs["payload"]
+        assert payload["matched_count"] == changed_at
+        assert payload["messages"] == [{"role": "user", "content": "changed"}, *rows[changed_at + 1 :]]
+    get_calls = [c for c in request.call_args_list if c.kwargs.get("method") == "GET"]
+    # Reconciliation can stop reading once the edit and any later truncated rows are accounted for.
+    assert len(get_calls) == (3 if changed_at == 10 else 17)
 
 
 def test_sync_mcp_space_change_and_validation(tmp_path, monkeypatch):

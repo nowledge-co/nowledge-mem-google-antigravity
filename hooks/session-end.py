@@ -45,6 +45,7 @@ def transcript_step_key(step):
 def transcript_messages(path):
     messages = []
     clipped = {}
+    truncated_contents = {}
     for step in transcript_steps(path):
         content = step.get("content")
         if not isinstance(content, str):
@@ -56,13 +57,15 @@ def transcript_messages(path):
         else:
             continue
 
-        if "content" in (step.get("truncated_fields") or ()) and isinstance(step.get("step_index"), int):
-            clipped[transcript_step_key(step)] = len(messages)
+        if "content" in (step.get("truncated_fields") or ()):
+            index = len(messages)
+            truncated_contents[str(index)] = content
+            if isinstance(step.get("step_index"), int):
+                clipped[transcript_step_key(step)] = index
         messages.append({"role": role, "content": content})
 
-    clipped_first_message = None
     if not clipped:
-        return messages, clipped_first_message
+        return messages, truncated_contents
 
     try:
         for step in transcript_steps(Path(path).with_name("transcript_full.jsonl")):
@@ -71,22 +74,20 @@ def transcript_messages(path):
             original = step.get("content")
             if index is None or not isinstance(original, str) or "content" in (step.get("truncated_fields") or ()):
                 continue
-            message = messages[index]
-            head, *tail = re.split(r"\n<truncated \d+ bytes>\n", message["content"], maxsplit=1)
-            after = tail[0] if tail else ""
             # The sibling can lag behind the log given to the hook. Verify both visible fragments.
-            if not original.startswith(head) or not original.endswith(after) or len(original) <= len(head) + len(after):
+            if not nmem_shared.matches_truncated_content(original, truncated_contents[str(index)]):
                 continue
-            if index == 0:
-                clipped_first_message = message
-            messages[index] = {**message, "content": original}
+            messages[index]["content"] = original
+            # The first row may still be the legacy anchor; other restored rows can be written in full.
+            if index != 0:
+                del truncated_contents[str(index)]
             del clipped[key]
             if not clipped:
                 break
     except (OSError, UnicodeError):
         pass
 
-    return messages, clipped_first_message
+    return messages, truncated_contents
 
 
 def main():
@@ -129,7 +130,7 @@ def capture(hook_input, conversation_id, transcript_path, artifact_directory_pat
         delays = (0.0, 0.5, 1.0)
         success = False
         messages = []
-        clipped_first_message = None
+        truncated_contents = {}
         title = f"Antigravity Session {conversation_id[:8]}"
 
         for delay in delays:
@@ -140,7 +141,7 @@ def capture(hook_input, conversation_id, transcript_path, artifact_directory_pat
                 continue
 
             try:
-                messages, clipped_first_message = transcript_messages(transcript_path)
+                messages, truncated_contents = transcript_messages(transcript_path)
             except (OSError, UnicodeError):
                 pass
 
@@ -151,23 +152,15 @@ def capture(hook_input, conversation_id, transcript_path, artifact_directory_pat
             title = thread_title(first_request, conversation_id)
 
             success, stop_retrying = nmem_shared.sync_thread_capture(
-                conversation_id, title, messages, space, host_agent_id
+                conversation_id, title, messages, space, host_agent_id, truncated_contents=truncated_contents
             )
-            if (
-                not success
-                and clipped_first_message
-                and nmem_shared.get_last_sync_failure_reason() == "divergent_history"
-            ):
-                # Older captures may already have saved this clipped prompt. Use it only as the original anchor.
-                messages[0] = clipped_first_message
-                success, stop_retrying = nmem_shared.sync_thread_capture(
-                    conversation_id, title, messages, space, host_agent_id
-                )
             if success or stop_retrying:
                 break
 
         if not success:
-            nmem_shared.save_unsynced_session(conversation_id, messages, title, space, host_agent_id)
+            nmem_shared.save_unsynced_session(
+                conversation_id, messages, title, space, host_agent_id, truncated_contents=truncated_contents
+            )
 
         # Seamlessly capture /learn learnings to nmem
         try:
