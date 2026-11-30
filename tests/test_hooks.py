@@ -3879,6 +3879,13 @@ def test_sync_mcp_config_ignores_malformed_host_config_and_self_path(tmp_path, m
     )
 
 
+def test_bridge_notice_hook_has_startup_headroom():
+    hooks_cfg = json.loads((HOOKS_DIR.parent / "hooks.json").read_text(encoding="utf-8"))
+    notice = hooks_cfg["nowledge-mem-bridge"]["PreInvocation"][0]
+    assert "bridge-notice" in notice["command"]
+    assert notice["timeout"] == 5
+
+
 def test_stop_hook_timeout_covers_thread_sync_budget():
     hooks_cfg = json.loads((HOOKS_DIR.parent / "hooks.json").read_text(encoding="utf-8"))
     stop_timeout = hooks_cfg["nowledge-mem-hooks"]["Stop"][0]["timeout"]

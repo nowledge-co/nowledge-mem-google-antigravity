@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.1.10 - Unreleased
+
+- Allow extra time for local Bridge arrival hooks under host load.
+
 ## 0.1.9 - 2026-11-28
 
 - Use the first user prompt as the title of captured ACP sessions.
