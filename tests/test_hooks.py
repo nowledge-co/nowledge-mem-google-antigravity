@@ -1014,7 +1014,13 @@ def test_session_end_captures_transcript(tmp_path, full_log):
         full_response = {**response, "content": original}
         full_response.pop("truncated_fields")
         transcript.with_name("transcript_full.jsonl").write_text(
-            "\n".join(map(json.dumps, [{**full_response, "created_at": {}}, full_response])), encoding="utf-8"
+            "\n".join(
+                map(
+                    json.dumps,
+                    [{**full_response, "created_at": {}}, {**full_response, "truncated_fields": 42}, full_response],
+                )
+            ),
+            encoding="utf-8",
         )
     hook_input = {
         "conversationId": "conv-12345",

@@ -76,7 +76,8 @@ def transcript_messages(path):
             key = transcript_step_key(step)
             index = clipped.get(key)
             original = step.get("content")
-            if index is None or not isinstance(original, str) or "content" in (step.get("truncated_fields") or ()):
+            flags = step.get("truncated_fields", [])
+            if index is None or not isinstance(original, str) or not isinstance(flags, list) or "content" in flags:
                 continue
             # The sibling can lag behind the log given to the hook. Verify both visible fragments.
             if not nmem_shared.matches_truncated_content(original, truncated_contents[str(index)]):
