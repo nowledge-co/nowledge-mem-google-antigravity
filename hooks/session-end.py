@@ -40,9 +40,14 @@ def transcript_steps(path):
 
 def transcript_step_key(step):
     fields = (step.get("created_at"), step.get("source"), step.get("type"))
-    if type(step.get("step_index")) is not int or not all(v is None or isinstance(v, str) for v in fields):
+    index = step.get("step_index")
+    if (
+        not isinstance(index, int)
+        or isinstance(index, bool)
+        or not all(v is None or isinstance(v, str) for v in fields)
+    ):
         return None
-    return step["step_index"], *fields
+    return index, *fields
 
 
 def transcript_messages(path):
