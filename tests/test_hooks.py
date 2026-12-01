@@ -1184,6 +1184,35 @@ def test_older_queue_never_replaces_newer_server_tail():
         assert all(call.kwargs.get("method") != "POST" for call in http.call_args_list)
 
 
+def test_unchanged_local_full_first_row_reuses_verified_legacy_checkpoint():
+    from urllib.parse import parse_qs, urlsplit
+
+    marker = "start\n<truncated 5 bytes>\nend"
+    stored = [{"id": str(i), "role": "user", "content": str(i)} for i in range(160)]
+    stored[0]["content"] = marker
+    local = [{**stored[0], "content": "start extra end"}, *stored[1:]]
+
+    def read(url, method="GET", **kwargs):
+        assert method == "GET"
+        query = parse_qs(urlsplit(url).query)
+        offset = int(query.get("offset", ["0"])[0])
+        limit = int(query["limit"][0])
+        return {"id": "legacy", "space_id": "work", "messages": stored[offset : offset + limit], "total_messages": 160}
+
+    with (
+        patch.object(nmem_shared, "is_backend_unreachable", return_value=False),
+        patch.object(nmem_shared, "http_request", side_effect=read) as http,
+    ):
+        for _ in range(2):
+            http.reset_mock()
+            assert nmem_shared.sync_thread_capture("legacy", "T", local, "work", truncated_contents={"0": marker}) == (
+                True,
+                True,
+            )
+        assert http.call_count == 2
+        assert "offset=128" in http.call_args.args[0]
+
+
 def test_read_hook_input_decodes_utf8_whatever_the_stdin_encoding():
     # On Windows a piped stdin decodes with the locale code page, such as GBK, but the payload is UTF-8.
     payload = {"conversationId": "conv-utf8", "transcriptPath": "C:/Users/\u5f20/t.jsonl"}
