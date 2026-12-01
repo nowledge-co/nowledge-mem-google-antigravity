@@ -27,6 +27,76 @@ def thread_title(content, conversation_id):
     return title or f"Antigravity Session {conversation_id[:8]}"
 
 
+def transcript_steps(path):
+    with open(path, encoding="utf-8") as transcript:
+        for line in transcript:
+            try:
+                step = json.loads(line)
+            except ValueError:
+                continue
+            if isinstance(step, dict):
+                yield step
+
+
+def transcript_step_key(step):
+    fields = (step.get("created_at"), step.get("source"), step.get("type"))
+    index = step.get("step_index")
+    if (
+        not isinstance(index, int)
+        or isinstance(index, bool)
+        or not all(v is None or isinstance(v, str) for v in fields)
+    ):
+        return None
+    return index, *fields
+
+
+def transcript_messages(path):
+    messages = []
+    clipped = {}
+    truncated_contents = {}
+    for step in transcript_steps(path):
+        content = step.get("content")
+        if not isinstance(content, str):
+            continue
+        if step.get("source") == "USER_EXPLICIT":
+            role = "user"
+        elif step.get("source") == "MODEL" and step.get("type") == "PLANNER_RESPONSE":
+            role = "assistant"
+        else:
+            continue
+
+        if "content" in (step.get("truncated_fields") or ()):
+            index = len(messages)
+            truncated_contents[str(index)] = content
+            key = transcript_step_key(step)
+            if key is not None:
+                clipped[key] = index
+        messages.append({"role": role, "content": content})
+
+    if not clipped:
+        return messages, truncated_contents
+
+    try:
+        for step in transcript_steps(Path(path).with_name("transcript_full.jsonl")):
+            key = transcript_step_key(step)
+            index = clipped.get(key)
+            original = step.get("content")
+            flags = step.get("truncated_fields", [])
+            if index is None or not isinstance(original, str) or not isinstance(flags, list) or "content" in flags:
+                continue
+            # The sibling can lag behind the log given to the hook. Verify both visible fragments.
+            if not nmem_shared.matches_truncated_content(original, truncated_contents[str(index)]):
+                continue
+            messages[index]["content"] = original
+            del clipped[key]
+            if not clipped:
+                break
+    except (OSError, UnicodeError):
+        pass
+
+    return messages, truncated_contents
+
+
 def main():
     hook_input = nmem_shared.read_hook_input()
     conversation_id = hook_input.get("conversationId")
@@ -67,6 +137,7 @@ def capture(hook_input, conversation_id, transcript_path, artifact_directory_pat
         delays = (0.0, 0.5, 1.0)
         success = False
         messages = []
+        truncated_contents = {}
         title = f"Antigravity Session {conversation_id[:8]}"
 
         for delay in delays:
@@ -77,26 +148,8 @@ def capture(hook_input, conversation_id, transcript_path, artifact_directory_pat
                 continue
 
             try:
-                current_messages = []
-                with open(transcript_path, encoding="utf-8") as f:
-                    for line in f:
-                        line = line.strip()
-                        if not line:
-                            continue
-                        try:
-                            step = json.loads(line)
-                            source = step.get("source")
-                            content = step.get("content")
-                            step_type = step.get("type")
-
-                            if source == "USER_EXPLICIT" and isinstance(content, str):
-                                current_messages.append({"role": "user", "content": content})
-                            elif source == "MODEL" and step_type == "PLANNER_RESPONSE" and isinstance(content, str):
-                                current_messages.append({"role": "assistant", "content": content})
-                        except Exception:
-                            pass
-                messages = current_messages
-            except Exception:
+                messages, truncated_contents = transcript_messages(transcript_path)
+            except (OSError, UnicodeError):
                 pass
 
             if not messages:
@@ -106,13 +159,15 @@ def capture(hook_input, conversation_id, transcript_path, artifact_directory_pat
             title = thread_title(first_request, conversation_id)
 
             success, stop_retrying = nmem_shared.sync_thread_capture(
-                conversation_id, title, messages, space, host_agent_id
+                conversation_id, title, messages, space, host_agent_id, truncated_contents=truncated_contents
             )
             if success or stop_retrying:
                 break
 
         if not success:
-            nmem_shared.save_unsynced_session(conversation_id, messages, title, space, host_agent_id)
+            nmem_shared.save_unsynced_session(
+                conversation_id, messages, title, space, host_agent_id, truncated_contents=truncated_contents
+            )
 
         # Seamlessly capture /learn learnings to nmem
         try:

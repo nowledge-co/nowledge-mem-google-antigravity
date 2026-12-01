@@ -985,32 +985,56 @@ def test_session_end_thread_title(content, expected):
     assert session_end.thread_title(content, "123456789") == expected
 
 
-@patch("nmem_shared.http_request")
-@patch("nmem_shared.read_hook_input")
-@patch("nmem_shared.save_unsynced_session")
-@patch("nmem_shared.resolve_space")
-@patch("sys.stdout.write")
-@patch("os.path.exists")
-@patch(
-    "builtins.open",
-    new_callable=mock_open,
-    read_data='{"source":"USER_EXPLICIT","type":"USER_INPUT","content":"<USER_REQUEST>Test request</USER_REQUEST>"}\n{"source":"MODEL","type":"PLANNER_RESPONSE","content":"Hello world!"}\n',
+@pytest.mark.parametrize(
+    "full_log", [None, "matching", "stale"], ids=["standard", "full-content", "stale-full-content"]
 )
-def test_session_end_captures_transcript(
-    mock_file, mock_exists, mock_stdout, mock_space, mock_save, mock_input, mock_http
-):
-    mock_input.return_value = {
+def test_session_end_captures_transcript(tmp_path, full_log):
+    transcript = tmp_path / "transcript.jsonl"
+    user_input = {
+        "source": "USER_EXPLICIT",
+        "type": "USER_INPUT",
+        "content": "<USER_REQUEST>Test request</USER_REQUEST>",
+    }
+    response = {
+        "step_index": 1,
+        "source": "MODEL",
+        "type": "PLANNER_RESPONSE",
+        "created_at": "2026-11-30T03:00:00Z",
+        "content": "Audit results.\n<truncated 54 bytes>\nEnd of report.",
+        "truncated_fields": ["content"],
+    }
+    transcript.write_text("\n".join(map(json.dumps, [user_input, response])), encoding="utf-8")
+    report = response["content"]
+    if full_log is not None:
+        original = "Audit results. The complete report includes the run evidence. End of report."
+        if full_log == "matching":
+            report = original
+        else:
+            original = original.replace("End of report.", "This earlier copy has a different ending.")
+        full_response = {**response, "content": original}
+        full_response.pop("truncated_fields")
+        transcript.with_name("transcript_full.jsonl").write_text(
+            "\n".join(
+                map(
+                    json.dumps,
+                    [{**full_response, "created_at": {}}, {**full_response, "truncated_fields": 42}, full_response],
+                )
+            ),
+            encoding="utf-8",
+        )
+    hook_input = {
         "conversationId": "conv-12345",
-        "transcriptPath": "/path/to/transcript.jsonl",
+        "transcriptPath": str(transcript),
         "fullyIdle": True,
     }
-    mock_exists.return_value = True
-    mock_space.return_value = "default"
-    mock_http.side_effect = [{"id": "conv-12345", "messages": []}, {"status": "ok"}]
-
-    with patch.object(sys, "argv", ["session-end.py"]):
+    with (
+        patch("nmem_shared.read_hook_input", return_value=hook_input),
+        patch("nmem_shared.resolve_space", return_value="default"),
+        patch("nmem_shared.sync_thread_capture", return_value=(True, True)) as sync,
+    ):
         session_end.main()
-        assert mock_http.call_count >= 2
+    messages = sync.call_args.args[2]
+    assert messages == [{"role": "user", "content": user_input["content"]}, {"role": "assistant", "content": report}]
 
 
 @patch("nmem_shared.http_request")
@@ -1042,51 +1066,93 @@ def test_session_end_offline_fallback(
         mock_save.assert_called_once()
 
 
-@patch("nmem_shared.save_unsynced_session")
 @patch("nmem_shared.sync_learnings_if_any")
-@patch("nmem_shared.is_backend_unreachable", return_value=False)
 @patch("nmem_shared.run_nmem_command")
 @patch("nmem_shared.http_request")
 @patch("nmem_shared.resolve_space", return_value="default")
+@pytest.mark.parametrize(
+    "scenario",
+    [
+        "ordinary-prefix",
+        "legacy-first",
+        "legacy-first-offline",
+        "legacy-linked",
+        "missing-full-first",
+        "missing-full-later",
+    ],
+)
 def test_session_end_reconciles_existing_thread_prefix(
-    mock_space, mock_http, mock_run, mock_unreachable, mock_learnings, mock_save, tmp_path
+    mock_space, mock_http, mock_run, mock_learnings, tmp_path, scenario
 ):
     # Only the unsent tail goes to an existing thread; the whole transcript must not be appended again.
     transcript = tmp_path / "transcript.jsonl"
-    transcript.write_text(
-        '{"source":"USER_EXPLICIT","type":"USER_INPUT","content":"Save this"}\n'
-        '{"source":"MODEL","type":"PLANNER_RESPONSE","content":"Saved."}\n',
-        encoding="utf-8",
-    )
-    mock_http.side_effect = [
-        {"id": "conv-prefix", "messages": [{"role": "user", "content": "Save this"}]},
-        {"status": "ok"},
-        {
-            "id": "conv-prefix",
-            "space_id": "default",
-            "messages": [{"role": "user", "content": "Save this"}, {"role": "assistant", "content": "Saved."}],
-        },
-    ]
+    prompt = {"step_index": 0, "source": "USER_EXPLICIT", "type": "USER_INPUT", "content": "Save this"}
+    response = {"step_index": 1, "source": "MODEL", "type": "PLANNER_RESPONSE", "content": "Saved."}
+    followup = {"step_index": 2, "source": "USER_EXPLICIT", "type": "USER_INPUT", "content": "Thanks"}
+    full_prompt = "Save this. The full request contains additional details about an earlier run. End of request."
+    full_response = "Saved. The response includes the complete explanation about the change. End of response."
+    if scenario in ("legacy-first", "legacy-first-offline", "legacy-linked", "missing-full-first"):
+        prompt.update({"content": "Save this.\n<truncated 52 bytes>\nEnd of request.", "truncated_fields": ["content"]})
+    if scenario in ("legacy-first", "legacy-first-offline", "legacy-linked", "missing-full-later"):
+        response.update({"content": "Saved.\n<truncated 44 bytes>\nEnd of response.", "truncated_fields": ["content"]})
+    if scenario.startswith("legacy"):
+        full_steps = [
+            {**prompt, "content": full_prompt},
+            {**response, "content": full_response},
+        ]
+        for step in full_steps:
+            step.pop("truncated_fields")
+        transcript.with_name("transcript_full.jsonl").write_text(
+            "\n".join(map(json.dumps, full_steps)), encoding="utf-8"
+        )
+    archived = [{"role": "user", "content": full_prompt if scenario == "missing-full-first" else prompt["content"]}]
+    steps = [prompt, response]
+    new_message = {"role": "assistant", "content": full_response if scenario.startswith("legacy") else "Saved."}
+    if scenario in ("missing-full-later", "legacy-linked"):
+        archived.append(
+            {"role": "assistant", "content": full_response if scenario == "missing-full-later" else response["content"]}
+        )
+        steps.append(followup)
+        new_message = {"role": "user", "content": "Thanks"}
+    transcript.write_text("\n".join(map(json.dumps, steps)), encoding="utf-8")
+    server_prefix = {"id": "conv-prefix", "space_id": "default", "messages": archived}
+
+    def fake_http(endpoint, method="GET", **kwargs):
+        if method == "POST":
+            return {"status": "ok"}
+        if "&limit=" in endpoint:
+            return {**server_prefix, "messages": [*archived, new_message]}
+        return server_prefix
+
+    mock_http.side_effect = fake_http
     hook_input = {"conversationId": "conv-prefix", "transcriptPath": str(transcript), "fullyIdle": True}
+    offline = scenario == "legacy-first-offline"
     with (
         patch("nmem_shared.read_hook_input", return_value=hook_input),
         patch("sys.stdout.write"),
         patch.object(sys, "argv", ["session-end.py"]),
+        patch("nmem_shared.is_backend_unreachable", side_effect=lambda: offline),
     ):
         session_end.main()
+        if offline:
+            assert nmem_shared.get_unsynced_sessions()
+            mock_http.assert_not_called()
+            offline = False
+            nmem_shared.retry_unsynced_sessions()
 
-    assert mock_http.call_count == 3
-    assert mock_http.call_args_list[1].args[0] == "/threads/conv-prefix/append"
-    payload = mock_http.call_args_list[1].kwargs["payload"]
-    assert payload["expected_message_count"] == 1
+    writes = [call for call in mock_http.call_args_list if call.kwargs.get("method") == "POST"]
+    assert len(writes) == 1
+    assert writes[0].args[0] == "/threads/conv-prefix/append"
+    payload = writes[0].kwargs["payload"]
+    assert payload["expected_message_count"] == len(archived)
     assert payload["idempotency_key"] == nmem_shared.build_append_idempotency_key(
-        "conv-prefix", 1, [{"role": "assistant", "content": "Saved."}]
+        "conv-prefix", len(archived), [new_message]
     )
     assert payload["space_id"] == "default"
     assert "space" not in payload
-    assert payload["messages"] == [{"role": "assistant", "content": "Saved."}]
+    assert payload["messages"] == [new_message]
     mock_run.assert_not_called()
-    mock_save.assert_not_called()
+    assert not nmem_shared.get_unsynced_sessions()
 
 
 @pytest.mark.parametrize(
@@ -1097,6 +1163,60 @@ def test_session_end_reconciles_existing_thread_prefix(
 def test_read_hook_input_gives_lifecycle_hooks_an_empty_payload_it_cannot_read(raw):
     with patch.object(sys, "stdin", io.TextIOWrapper(io.BytesIO(raw), encoding="utf-8")):
         assert nmem_shared.read_hook_input() == {}
+
+
+def test_offline_snapshot_preserves_full_reply_and_new_turn(tmp_path, monkeypatch):
+    path = tmp_path / "unsynced.json"
+    monkeypatch.setattr(nmem_shared, "get_unsynced_queue_path", lambda: path)
+    full = {"role": "assistant", "content": "start important details end"}
+    marker = "start\n<truncated 18 bytes>\nend"
+    new = {"role": "user", "content": "next question"}
+    nmem_shared.save_unsynced_session("q", [full], "Q", "work", None)
+    nmem_shared.save_unsynced_session(
+        "q", [{**full, "content": marker}, new], "Q", "work", None, truncated_contents={"0": marker}
+    )
+    assert json.loads(path.read_text())["q"]["messages"] == [full, new]
+
+
+def test_older_queue_never_replaces_newer_server_tail():
+    stored = [{"role": "user", "content": v} for v in ("question", "full reply", "new question")]
+    stale = [stored[0], {**stored[1], "content": "clipped"}]
+    detail = {"id": "q", "space_id": "work", "messages": stored, "total_messages": 3}
+    with (
+        patch.object(nmem_shared, "is_backend_unreachable", return_value=False),
+        patch.object(nmem_shared, "http_request", return_value=detail) as http,
+    ):
+        assert nmem_shared.sync_thread_capture("q", "Q", stale, "work", queued=True) == (False, True)
+        assert all(call.kwargs.get("method") != "POST" for call in http.call_args_list)
+
+
+def test_unchanged_local_full_first_row_reuses_verified_legacy_checkpoint():
+    from urllib.parse import parse_qs, urlsplit
+
+    marker = "start\n<truncated 5 bytes>\nend"
+    stored = [{"id": str(i), "role": "user", "content": str(i)} for i in range(160)]
+    stored[0]["content"] = marker
+    local = [{**stored[0], "content": "start extra end"}, *stored[1:]]
+
+    def read(url, method="GET", **kwargs):
+        assert method == "GET"
+        query = parse_qs(urlsplit(url).query)
+        offset = int(query.get("offset", ["0"])[0])
+        limit = int(query["limit"][0])
+        return {"id": "legacy", "space_id": "work", "messages": stored[offset : offset + limit], "total_messages": 160}
+
+    with (
+        patch.object(nmem_shared, "is_backend_unreachable", return_value=False),
+        patch.object(nmem_shared, "http_request", side_effect=read) as http,
+    ):
+        for _ in range(2):
+            http.reset_mock()
+            assert nmem_shared.sync_thread_capture("legacy", "T", local, "work", truncated_contents={"0": marker}) == (
+                True,
+                True,
+            )
+        assert http.call_count == 2
+        assert "offset=128" in http.call_args.args[0]
 
 
 def test_read_hook_input_decodes_utf8_whatever_the_stdin_encoding():
@@ -3004,10 +3124,18 @@ def test_pending_capture_replays_only_for_original_account(tmp_path, monkeypatch
     assert list(json.loads(path.read_text())) == ["legacy"]
 
 
-@pytest.mark.parametrize("changed", [False, True])
-def test_paginated_capture_requires_complete_prefix_and_honors_reconcile_refusal(changed):
+@pytest.mark.parametrize("changed_at", [None, 500, 10], ids=["match", "edit", "edit-before-truncated-row"])
+def test_paginated_capture_requires_complete_prefix_and_honors_reconcile_refusal(changed_at):
     rows = [{"role": "user", "content": str(i)} for i in range(501)]
-    local = [*rows[:-1], {"role": "user", "content": "changed"}] if changed else rows
+    local = list(rows)
+    truncated_contents = {}
+    if changed_at is not None:
+        local[changed_at] = {"role": "user", "content": "changed"}
+    if changed_at == 10:
+        rows[40] = {"role": "user", "content": "Full text saved in a previous capture."}
+        truncated = "Full text\n<truncated 16 bytes>\nprevious capture."
+        local[40] = {"role": "user", "content": truncated}
+        truncated_contents["40"] = truncated
 
     def fake_http(endpoint, method="GET", payload=None, **kwargs):
         if method == "GET":
@@ -3031,16 +3159,19 @@ def test_paginated_capture_requires_complete_prefix_and_honors_reconcile_refusal
         patch.object(nmem_shared, "is_backend_unreachable", return_value=False),
         patch.object(nmem_shared, "http_request", side_effect=fake_http) as request,
     ):
-        assert nmem_shared.sync_thread_capture("c", "Title", local, "project") == (not changed, True)
+        assert nmem_shared.sync_thread_capture(
+            "c", "Title", local, "project", truncated_contents=truncated_contents
+        ) == (changed_at is None, True)
     assert request.call_args_list[0].args == ("/threads/c?space_id=project&limit=0",)
     assert request.call_args_list[1].args == ("/threads/c?space_id=project&limit=32",)
-    # Full unknown prefix (501 rows) must be verified across bounded <=32 pages (16 pages + 1 limit=0 metadata GET).
-    get_calls = [c for c in request.call_args_list if c.kwargs.get("method") == "GET"]
-    assert len(get_calls) == 17
-    if changed:
+    if changed_at is not None:
         assert request.call_args.args == ("/threads/c/reconcile-tail",)
-        assert request.call_args.kwargs["payload"]["matched_count"] == 500
-        assert request.call_args.kwargs["payload"]["messages"] == [{"role": "user", "content": "changed"}]
+        payload = request.call_args.kwargs["payload"]
+        assert payload["matched_count"] == changed_at
+        assert payload["messages"] == [{"role": "user", "content": "changed"}, *rows[changed_at + 1 :]]
+    get_calls = [c for c in request.call_args_list if c.kwargs.get("method") == "GET"]
+    # Reconciliation can stop reading once the edit and any later truncated rows are accounted for.
+    assert len(get_calls) == (3 if changed_at == 10 else 17)
 
 
 def test_sync_mcp_space_change_and_validation(tmp_path, monkeypatch):
