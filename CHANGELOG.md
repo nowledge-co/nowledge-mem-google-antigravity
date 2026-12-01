@@ -1,7 +1,8 @@
 # Changelog
 
-## 0.1.10 - Unreleased
+## 0.1.10 - 2026-12-01
 
+- Capture full messages when Antigravity clips its transcript but still has the original text. Offline retries preserve newer conversation history.
 - Allow extra time for local Bridge arrival hooks under host load.
 
 ## 0.1.9 - 2026-11-28
