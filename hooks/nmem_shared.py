@@ -1634,8 +1634,22 @@ def save_unsynced_session(
             key = conv_id
             if f"{scope}:{conv_id}" in queue or (key in queue and queue[key].get("connection_scope") != scope):
                 key = f"{scope}:{conv_id}"
-            fingerprint = _messages_fingerprint(messages)
             existing = queue.get(key)
+            if truncated_contents and isinstance(existing, dict) and existing.get("space") == space:
+                messages = list(messages)
+                previous = existing.get("messages")
+                if isinstance(previous, list):
+                    for i, row in enumerate(previous[: len(messages)]):
+                        marker = truncated_contents.get(str(i))
+                        if isinstance(row, dict) and isinstance(marker, str) and messages[i].get("content") == marker:
+                            role, full = _message_role_content(row)
+                            if (
+                                role == messages[i].get("role")
+                                and isinstance(full, str)
+                                and matches_truncated_content(full, marker)
+                            ):
+                                messages[i] = {**messages[i], "content": full}
+            fingerprint = _messages_fingerprint(messages)
             entry: dict = {
                 "connection_scope": scope,
                 "conversation_id": conv_id,
@@ -2054,7 +2068,7 @@ def _preserve_stored_content(rows, messages, truncated_contents, offset=0):
         if role != stored_role or not isinstance(stored, str) or stored == content:
             continue
         if (content == truncated and matches_truncated_content(stored, truncated)) or (
-            index == 0 and stored == truncated
+            stored == truncated and matches_truncated_content(content, truncated)
         ):
             messages[index] = {**messages[index], "content": stored}
 
@@ -2306,6 +2320,7 @@ def sync_thread_capture(
     host_agent_id: str | None = None,
     *,
     truncated_contents: dict[str, str] | None = None,
+    queued: bool = False,
 ) -> tuple[bool, bool]:
     """Synchronize a single thread via HTTP (with CLI fallback).
 
@@ -2320,6 +2335,7 @@ def sync_thread_capture(
         return False, True
 
     truncated_contents = truncated_contents if isinstance(truncated_contents, dict) else {}
+    source_messages = messages
     if truncated_contents:
         messages = list(messages)
 
@@ -2363,7 +2379,7 @@ def sync_thread_capture(
             if persisted_rows is not None
             else None
         )
-        _save_thread_sync_checkpoint(conv_id, space, messages, persisted, _extract_row_ids(tail_rows))
+        _save_thread_sync_checkpoint(conv_id, space, source_messages, persisted, _extract_row_ids(tail_rows))
         return True
 
     try:
@@ -2424,7 +2440,7 @@ def sync_thread_capture(
                 if not space or spaces_match(space, res_space):
                     if total == len(messages):
                         _save_thread_sync_checkpoint(
-                            conv_id, space, messages, verified_detail or check_res, verified_tail_ids
+                            conv_id, space, source_messages, verified_detail or check_res, verified_tail_ids
                         )
                     return True, True
                 _set_last_sync_failure_reason("space_mismatch")
@@ -2455,6 +2471,11 @@ def sync_thread_capture(
                 return http_persisted(app_res, write_start=matched_count), True
 
             # Tail diverged after a matching prefix: reconcile only the differing tail.
+            if queued:
+                # A queued snapshot has no authority to replace later server history.
+                # Keep it recoverable in the dead-letter queue instead.
+                _set_last_sync_failure_reason("divergent_history")
+                return False, True
             tail_delta = messages[matched_count:]
             rec_payload: dict = {"matched_count": matched_count, "messages": tail_delta}
             if space:
@@ -2540,7 +2561,7 @@ def sync_thread_capture(
             if verified_rows is not None
             else None
         )
-        _save_thread_sync_checkpoint(conv_id, space, messages, verified_detail, _extract_row_ids(tail_rows))
+        _save_thread_sync_checkpoint(conv_id, space, source_messages, verified_detail, _extract_row_ids(tail_rows))
         return True
 
     initial_cli_args = (
@@ -2564,7 +2585,9 @@ def sync_thread_capture(
                 total = detail.get("total_messages", len(rows)) if isinstance(detail, dict) else len(rows)
                 if prefix == len(messages):
                     if isinstance(total, int) and total == len(messages):
-                        _save_thread_sync_checkpoint(conv_id, space, messages, detail, _extract_row_ids(rows[:total]))
+                        _save_thread_sync_checkpoint(
+                            conv_id, space, source_messages, detail, _extract_row_ids(rows[:total])
+                        )
                     return True, True
                 matched_count = prefix
                 thread_exists = True
@@ -2599,7 +2622,7 @@ def sync_thread_capture(
                     if min_len == len(messages):
                         if total == len(messages):
                             _save_thread_sync_checkpoint(
-                                conv_id, space, messages, verified_detail or detail, verified_tail_ids
+                                conv_id, space, source_messages, verified_detail or detail, verified_tail_ids
                             )
                         return True, True
                     matched_count = total
@@ -2707,6 +2730,7 @@ def retry_unsynced_sessions(*, now: float | None = None, ignore_backoff: bool = 
                         space,
                         host_agent_id,
                         truncated_contents=data.get("truncated_contents"),
+                        queued=True,
                     )
                     failure_reason = get_last_sync_failure_reason() or (
                         "backend_unreachable" if is_backend_unreachable() else "sync_failed"

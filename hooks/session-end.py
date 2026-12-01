@@ -39,7 +39,10 @@ def transcript_steps(path):
 
 
 def transcript_step_key(step):
-    return step.get("step_index"), step.get("created_at"), step.get("source"), step.get("type")
+    fields = (step.get("created_at"), step.get("source"), step.get("type"))
+    if type(step.get("step_index")) is not int or not all(v is None or isinstance(v, str) for v in fields):
+        return None
+    return step["step_index"], *fields
 
 
 def transcript_messages(path):
@@ -60,8 +63,9 @@ def transcript_messages(path):
         if "content" in (step.get("truncated_fields") or ()):
             index = len(messages)
             truncated_contents[str(index)] = content
-            if isinstance(step.get("step_index"), int):
-                clipped[transcript_step_key(step)] = index
+            key = transcript_step_key(step)
+            if key is not None:
+                clipped[key] = index
         messages.append({"role": role, "content": content})
 
     if not clipped:
@@ -78,9 +82,6 @@ def transcript_messages(path):
             if not nmem_shared.matches_truncated_content(original, truncated_contents[str(index)]):
                 continue
             messages[index]["content"] = original
-            # The first row may still be the legacy anchor; other restored rows can be written in full.
-            if index != 0:
-                del truncated_contents[str(index)]
             del clipped[key]
             if not clipped:
                 break

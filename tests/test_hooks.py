@@ -1013,7 +1013,9 @@ def test_session_end_captures_transcript(tmp_path, full_log):
             original = original.replace("End of report.", "This earlier copy has a different ending.")
         full_response = {**response, "content": original}
         full_response.pop("truncated_fields")
-        transcript.with_name("transcript_full.jsonl").write_text(json.dumps(full_response), encoding="utf-8")
+        transcript.with_name("transcript_full.jsonl").write_text(
+            "\n".join(map(json.dumps, [{**full_response, "created_at": {}}, full_response])), encoding="utf-8"
+        )
     hook_input = {
         "conversationId": "conv-12345",
         "transcriptPath": str(transcript),
@@ -1064,7 +1066,14 @@ def test_session_end_offline_fallback(
 @patch("nmem_shared.resolve_space", return_value="default")
 @pytest.mark.parametrize(
     "scenario",
-    ["ordinary-prefix", "legacy-first", "legacy-first-offline", "missing-full-first", "missing-full-later"],
+    [
+        "ordinary-prefix",
+        "legacy-first",
+        "legacy-first-offline",
+        "legacy-linked",
+        "missing-full-first",
+        "missing-full-later",
+    ],
 )
 def test_session_end_reconciles_existing_thread_prefix(
     mock_space, mock_http, mock_run, mock_learnings, tmp_path, scenario
@@ -1076,9 +1085,9 @@ def test_session_end_reconciles_existing_thread_prefix(
     followup = {"step_index": 2, "source": "USER_EXPLICIT", "type": "USER_INPUT", "content": "Thanks"}
     full_prompt = "Save this. The full request contains additional details about an earlier run. End of request."
     full_response = "Saved. The response includes the complete explanation about the change. End of response."
-    if scenario in ("legacy-first", "legacy-first-offline", "missing-full-first"):
+    if scenario in ("legacy-first", "legacy-first-offline", "legacy-linked", "missing-full-first"):
         prompt.update({"content": "Save this.\n<truncated 52 bytes>\nEnd of request.", "truncated_fields": ["content"]})
-    if scenario in ("legacy-first", "legacy-first-offline", "missing-full-later"):
+    if scenario in ("legacy-first", "legacy-first-offline", "legacy-linked", "missing-full-later"):
         response.update({"content": "Saved.\n<truncated 44 bytes>\nEnd of response.", "truncated_fields": ["content"]})
     if scenario.startswith("legacy"):
         full_steps = [
@@ -1093,8 +1102,10 @@ def test_session_end_reconciles_existing_thread_prefix(
     archived = [{"role": "user", "content": full_prompt if scenario == "missing-full-first" else prompt["content"]}]
     steps = [prompt, response]
     new_message = {"role": "assistant", "content": full_response if scenario.startswith("legacy") else "Saved."}
-    if scenario == "missing-full-later":
-        archived.append({"role": "assistant", "content": full_response})
+    if scenario in ("missing-full-later", "legacy-linked"):
+        archived.append(
+            {"role": "assistant", "content": full_response if scenario == "missing-full-later" else response["content"]}
+        )
         steps.append(followup)
         new_message = {"role": "user", "content": "Thanks"}
     transcript.write_text("\n".join(map(json.dumps, steps)), encoding="utf-8")
@@ -1146,6 +1157,31 @@ def test_session_end_reconciles_existing_thread_prefix(
 def test_read_hook_input_gives_lifecycle_hooks_an_empty_payload_it_cannot_read(raw):
     with patch.object(sys, "stdin", io.TextIOWrapper(io.BytesIO(raw), encoding="utf-8")):
         assert nmem_shared.read_hook_input() == {}
+
+
+def test_offline_snapshot_preserves_full_reply_and_new_turn(tmp_path, monkeypatch):
+    path = tmp_path / "unsynced.json"
+    monkeypatch.setattr(nmem_shared, "get_unsynced_queue_path", lambda: path)
+    full = {"role": "assistant", "content": "start important details end"}
+    marker = "start\n<truncated 18 bytes>\nend"
+    new = {"role": "user", "content": "next question"}
+    nmem_shared.save_unsynced_session("q", [full], "Q", "work", None)
+    nmem_shared.save_unsynced_session(
+        "q", [{**full, "content": marker}, new], "Q", "work", None, truncated_contents={"0": marker}
+    )
+    assert json.loads(path.read_text())["q"]["messages"] == [full, new]
+
+
+def test_older_queue_never_replaces_newer_server_tail():
+    stored = [{"role": "user", "content": v} for v in ("question", "full reply", "new question")]
+    stale = [stored[0], {**stored[1], "content": "clipped"}]
+    detail = {"id": "q", "space_id": "work", "messages": stored, "total_messages": 3}
+    with (
+        patch.object(nmem_shared, "is_backend_unreachable", return_value=False),
+        patch.object(nmem_shared, "http_request", return_value=detail) as http,
+    ):
+        assert nmem_shared.sync_thread_capture("q", "Q", stale, "work", queued=True) == (False, True)
+        assert all(call.kwargs.get("method") != "POST" for call in http.call_args_list)
 
 
 def test_read_hook_input_decodes_utf8_whatever_the_stdin_encoding():
