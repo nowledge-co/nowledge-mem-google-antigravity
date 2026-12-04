@@ -165,3 +165,49 @@ def test_machine_guid_fallback_runs_real_powershell_hidden():
         assert nmem_shared._get_windows_machine_guid()
     call.assert_called_once()
     assert call.call_args.kwargs["creationflags"] & subprocess.CREATE_NO_WINDOW
+
+
+def test_hook_diagnostic_episode_survives_separate_processes(tmp_path):
+    import subprocess
+
+    root = Path(__file__).resolve().parents[1]
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    declaration = workspace / ".nmemspace"
+    declaration.write_text("", encoding="utf-8")
+    artifact = tmp_path / "session"
+    artifact.mkdir()
+    payload = {"conversationId": "fixture", "workspacePaths": [str(workspace)], "artifactDirectoryPath": str(artifact)}
+    environment = {
+        **os.environ,
+        "HOME": str(tmp_path),
+        "USERPROFILE": str(tmp_path),
+        "NMEM_IGNORE_HOST_CONFIG": "1",
+        "NMEM_API_URL": "http://127.0.0.1:9",
+        "NMEM_API_KEY": "",
+        "NMEM_SPACE": "",
+        "NMEM_SPACE_ID": "",
+    }
+
+    def invoke():
+        result = subprocess.run(
+            [sys.executable, str(root / "hooks" / "nmem_entrypoint.py"), "post-invocation"],
+            input=json.dumps(payload),
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            cwd=root,
+            env=environment,
+            timeout=15,
+            **nmem_shared._windows_no_window_kwargs(),
+        )
+        assert result.returncode == 0, result.stderr
+        return json.loads(result.stdout)
+
+    first = invoke()
+    assert "configuration error" in first["injectSteps"][0]["systemMessage"]["systemMessage"]
+    assert invoke() == {}
+    declaration.unlink()
+    assert invoke() == {}
+    declaration.write_text("", encoding="utf-8")
+    assert invoke() == first

@@ -14,4 +14,4 @@ def main():
         {"hook_event_name": "UserPromptSubmit", "session_id": payload.get("conversationId")}, host="antigravity"
     )
     hint = notice.get("hookSpecificOutput", {}).get("additionalContext")
-    nmem_shared.emit({"injectSteps": [{"systemMessage": hint}]} if hint else {})
+    nmem_shared.emit({"injectSteps": [nmem_shared.system_message_step(hint)]} if hint else {})

@@ -1928,7 +1928,7 @@ def test_bridge_start_requires_opt_in_and_configured_context(monkeypatch, capsys
 
     output = json.loads(capsys.readouterr().out)
     if expects_hint:
-        hint = output["injectSteps"][0]["systemMessage"]
+        hint = output["injectSteps"][0]["systemMessage"]["systemMessage"]
         assert "nmem-bridge-chat" in hint
         assert "NMEM_AGENT_CONTEXT" in hint
         assert "check one page" in hint
@@ -3462,7 +3462,7 @@ def test_bridge_notice_uses_actual_session_without_network(monkeypatch, capsys, 
     hook.main()
     result = json.loads(capsys.readouterr().out)
     if expected:
-        assert result == {"injectSteps": [{"systemMessage": "Fresh local notice"}]}
+        assert result == {"injectSteps": [{"systemMessage": {"systemMessage": "Fresh local notice"}}]}
         notice.assert_called_once_with(
             {"hook_event_name": "UserPromptSubmit", "session_id": "actual-conversation"}, host="antigravity"
         )
@@ -3477,7 +3477,7 @@ def test_bridge_start_correlates_actual_conversation(monkeypatch, capsys):
     monkeypatch.setenv("NMEM_AGENT_CONTEXT", "approved")
     monkeypatch.setattr(nmem_shared, "read_hook_input", lambda: {"conversationId": "actual-conversation"})
     hook.main()
-    hint = json.loads(capsys.readouterr().out)["injectSteps"][0]["systemMessage"]
+    hint = json.loads(capsys.readouterr().out)["injectSteps"][0]["systemMessage"]["systemMessage"]
     assert '"session_id": "actual-conversation"' in hint
     assert "notices subscribe" in hint
     assert "not native sessions" in hint
@@ -4151,3 +4151,162 @@ def test_pre_invocation_space_error_uses_persistent_diagnostic():
         session_start.main()
     emit.assert_called_once()
     assert "fixture error" in emit.call_args.args[0]["injectSteps"][0]["systemMessage"]["systemMessage"]
+
+
+def test_post_invocation_reports_each_space_error_episode_once(tmp_path):
+    payload = {"conversationId": "fixture", "artifactDirectoryPath": str(tmp_path), "workspacePaths": [str(tmp_path)]}
+    errors = [
+        nmem_shared.SpaceResolutionError("missing A"),
+        nmem_shared.SpaceResolutionError("missing A"),
+        None,
+        nmem_shared.SpaceResolutionError("missing A"),
+        nmem_shared.SpaceResolutionError("missing B"),
+        nmem_shared.SpaceResolutionError("missing B"),
+    ]
+    with (
+        patch("nmem_shared.read_hook_input", return_value=payload),
+        patch("nmem_shared.validate_workspace_space_configuration", side_effect=errors),
+        patch("nmem_shared.get_unsynced_sessions", return_value={}),
+        patch("nmem_shared.emit") as emit,
+    ):
+        for _ in errors:
+            post_invocation.main()
+    results = [call.args[0] for call in emit.call_args_list]
+    assert [bool(result.get("injectSteps")) for result in results] == [True, False, False, True, True, False]
+    assert "missing B" in results[4]["injectSteps"][0]["systemMessage"]["systemMessage"]
+
+
+def test_learning_space_error_recovery_requires_actual_space_resolution(tmp_path):
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    (workspace / ".nmemspace").write_text("fixture-space", encoding="utf-8")
+    artifact = tmp_path / "session"
+    artifact.mkdir()
+    (artifact / "learning_proposal.md").write_text(
+        "# Learning Proposal - Fixture\n\nFixture learning", encoding="utf-8"
+    )
+    transcript = artifact / "transcript.jsonl"
+    transcript.write_text(
+        json.dumps({"source": "USER_EXPLICIT", "content": "learning_proposal.md approved this document"}),
+        encoding="utf-8",
+    )
+    payload = {
+        "conversationId": "fixture",
+        "workspacePaths": [str(workspace)],
+        "artifactDirectoryPath": str(artifact),
+        "transcriptPath": str(transcript),
+    }
+    with (
+        patch("nmem_shared.read_hook_input", return_value=payload),
+        patch("nmem_shared.get_existing_spaces", return_value=[]) as catalog,
+        patch("nmem_shared.run_nmem_command", return_value=MagicMock(returncode=0, stdout="{}")),
+        patch("nmem_shared.get_host_agent_fingerprint", return_value="fixture-host"),
+        patch("nmem_shared.emit") as emit,
+        patch.object(sys, "argv", ["session-start.py", "--pre-invocation"]),
+    ):
+        session_start.main()
+        session_start.main()
+        # An invocation without an approved proposal is not a recovery signal.
+        (artifact / "learning_proposal.md").rename(artifact / "proposal.tmp")
+        session_start.main()
+        (artifact / "proposal.tmp").rename(artifact / "learning_proposal.md")
+        session_start.main()
+        catalog.return_value = [{"id": "fixture-space"}]
+        session_start.main()
+        catalog.return_value = []
+        session_start.main()
+    assert [bool(call.args[0].get("injectSteps")) for call in emit.call_args_list] == [
+        True,
+        False,
+        False,
+        False,
+        False,
+        True,
+    ]
+
+
+def test_offline_warning_reports_backoff_without_claiming_a_worker_started():
+    pending = {"fixture": {"messages": [{"role": "user", "content": "fixture"}], "next_retry_at": 1300.0}}
+    with (
+        patch("nmem_shared.read_hook_input", return_value={"conversationId": "fixture"}),
+        patch("nmem_shared.get_unsynced_sessions", return_value=pending),
+        patch("nmem_shared.time.time", return_value=1000.0),
+        patch("nmem_shared.should_emit_unsynced_warning", return_value=True),
+        patch("nmem_shared.record_unsynced_warning_emitted"),
+        patch("nmem_shared.retry_unsynced_sessions_async") as retry,
+        patch("nmem_shared.emit") as emit,
+    ):
+        post_invocation.main()
+    retry.assert_not_called()
+    text = emit.call_args.args[0]["injectSteps"][0]["systemMessage"]["systemMessage"]
+    assert "No pending session is ready for retry." in text
+    assert "has been triggered" not in text
+
+
+def test_space_diagnostics_preserve_conversation_and_recovery_owners(tmp_path):
+    payload = {"conversationId": "first", "artifactDirectoryPath": str(tmp_path)}
+    other = {**payload, "conversationId": "second"}
+    error = nmem_shared.SpaceResolutionError("fixture configuration error")
+    assert nmem_shared.space_diagnostic_steps(payload, error, owner="mcp")
+    assert nmem_shared.space_diagnostic_steps(payload, error) == []
+    assert nmem_shared.space_diagnostic_steps(other, error)
+    nmem_shared.clear_space_diagnostic(payload)
+    # A successful workspace check does not establish MCP configuration recovery.
+    assert nmem_shared.space_diagnostic_steps(payload, error, owner="mcp") == []
+    nmem_shared.clear_space_diagnostic(payload, owner="mcp")
+    assert nmem_shared.space_diagnostic_steps(payload, error)
+    persisted = (tmp_path / ".nmem" / "space_diagnostics.json").read_text()
+    assert "fixture configuration error" not in persisted
+    assert "first" not in persisted and "second" not in persisted
+
+
+def test_space_diagnostics_remain_visible_when_local_state_cannot_be_written(tmp_path):
+    payload = {"conversationId": "fixture", "artifactDirectoryPath": str(tmp_path)}
+    error = nmem_shared.SpaceResolutionError("fixture configuration error")
+    with patch("nmem_shared._write_json_atomic", side_effect=OSError("fixture failure")):
+        assert nmem_shared.space_diagnostic_steps(payload, error)
+        assert nmem_shared.space_diagnostic_steps(payload, error)
+    assert not (tmp_path / ".nmem" / "space_diagnostics.lock").exists()
+
+
+def test_space_diagnostic_without_conversation_never_suppresses_another_session(tmp_path):
+    payload = {"artifactDirectoryPath": str(tmp_path)}
+    error = nmem_shared.SpaceResolutionError("fixture configuration error")
+    assert nmem_shared.space_diagnostic_steps(payload, error)
+    assert nmem_shared.space_diagnostic_steps(payload, error)
+    assert not (tmp_path / ".nmem").exists()
+
+
+def test_space_diagnostic_path_failure_does_not_hide_the_error():
+    payload = {"conversationId": "fixture", "artifactDirectoryPath": []}
+    error = nmem_shared.SpaceResolutionError("fixture configuration error")
+    with patch("nmem_shared.resolve_session_dir", side_effect=OSError("fixture path failure")):
+        assert nmem_shared.space_diagnostic_steps(payload, error)
+        nmem_shared.clear_space_diagnostic(payload)
+
+
+def test_post_invocation_without_workspace_cannot_clear_learning_space_error(tmp_path):
+    payload = {"conversationId": "fixture", "artifactDirectoryPath": str(tmp_path)}
+    error = nmem_shared.SpaceResolutionError("fixture configuration error")
+    assert nmem_shared.space_diagnostic_steps(payload, error)
+    with (
+        patch("nmem_shared.read_hook_input", return_value=payload),
+        patch("nmem_shared.get_unsynced_sessions", return_value={}),
+        patch("nmem_shared.emit") as emit,
+    ):
+        post_invocation.main()
+    emit.assert_called_once_with({})
+    assert nmem_shared.space_diagnostic_steps(payload, error) == []
+
+
+def test_space_diagnostic_does_not_wait_for_another_hooks_cache_lock(tmp_path):
+    directory = tmp_path / ".nmem"
+    directory.mkdir()
+    lock = directory / "space_diagnostics.lock"
+    lock.write_text(str(os.getpid()), encoding="utf-8")
+    payload = {"conversationId": "fixture", "artifactDirectoryPath": str(tmp_path)}
+    error = nmem_shared.SpaceResolutionError("fixture configuration error")
+    with patch("nmem_shared.time.sleep", side_effect=AssertionError("diagnostic must not wait")) as sleep:
+        assert nmem_shared.space_diagnostic_steps(payload, error)
+    sleep.assert_not_called()
+    assert lock.read_text() == str(os.getpid())

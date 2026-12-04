@@ -26,7 +26,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 - Ignore child-agent Stop events when capturing conversations. Keep short main conversations and later replies synchronized.
-- Hide Windows startup retry and machine-identity fallback processes, and retain offline/configuration diagnostics as persistent system messages.
+- Hide Windows startup retry and machine-identity fallback processes. Keep diagnostics and Bridge hints in the supported system-message format, suppress repeated configuration errors, and report offline retry state accurately.
 
 ## [0.1.7]
 

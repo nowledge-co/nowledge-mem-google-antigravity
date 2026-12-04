@@ -58,7 +58,9 @@ flowchart TD
   3. Emits `injectSteps` with one `systemMessage` step containing a `<nowledge_context_bundle>` block. A `systemMessage` stays in the conversation for later model calls and turns; the deprecated `ephemeralMessage` is dropped after the first model call.
   4. Launches a background retry daemon (`python3 session-start.py --retry-only`) to flush any pending unsynced sessions from `~/.nowledge-mem/plugins/antigravity/unsynced.json`.
 - **Windows process policy**: startup retry and the MachineGuid PowerShell fallback both use `_windows_no_window_kwargs()`, matching existing CLI/background-worker launches. Other platforms receive no Windows-only flags.
-- **Diagnostic output**: startup, learning-proposal and post-invocation errors/offline warnings use `{"systemMessage": {"systemMessage": text}}`. Offline warnings retain their per-conversation throttle; this does not inject startup context on each model call.
+- **Host output**: `system_message_step()` supplies the nested `{"systemMessage": {"systemMessage": text}}` envelope for startup, diagnostics and both registered Bridge hooks. Bridge opt-in, actor binding and first-invocation gates stay intact.
+- **Diagnostic episodes**: workspace errors are shared across PreInvocation and PostInvocation. An unseen/changed fingerprint emits once; identical active errors suppress. Successful validation of a known workspace or actual learning-proposal Space resolution clears workspace state. PostInvocation without workspace identity is not a recovery signal. An invocation without a proposal cannot clear it. MCP configuration has a separate recovery owner; equal active errors across owners share one message, and a successful workspace check cannot clear an unresolved MCP error. Local state stores only conversation/error hashes, at most 128 conversations and two owners per file, with a 64KiB read bound and atomic replacement under the existing lock in non-blocking mode. A contended diagnostic lock leaves the error visible without waiting; existing capture/retry lock behavior remains blocking. Unavailable state leaves errors visible and never grants write admission.
+- **Offline diagnostics**: warnings retain the existing per-conversation throttle and describe observed ready/backoff state. Calling the background helper does not establish that it spawned a worker. No startup context is injected on each model call.
 - **PreInvocation trigger** (`session-start --pre-invocation`): runs before every model call. It syncs approved `learning_proposal.md` artifacts and never injects the startup context. `invocationNum` in its payload restarts at `0` on every user turn, so it cannot identify the first turn of a conversation.
 
 ### 2. PreToolUse Gate Hook (`hooks/nmem-gate.py`)
@@ -112,7 +114,7 @@ flowchart TD
 
 ### Bridge SessionStart
 
-The separate Bridge `SessionStart` group runs `hooks/bridge-start.py` through the shared entrypoint. When enabled alongside an approved `NMEM_AGENT_CONTEXT`, it emits one ephemeral instruction. The agent uses the CLI to verify the Context and check one page in its exact Space. Interactive identity-wide CLI reads retain the original Space on each message. The bundled skill also documents exact-Space Remote MCP calls for explicit interactive requests.
+The separate Bridge `SessionStart` group runs `hooks/bridge-start.py` through the shared entrypoint. When enabled alongside an approved `NMEM_AGENT_CONTEXT`, it emits one persistent system-message instruction. The agent uses the CLI to verify the Context and check one page in its exact Space. Interactive identity-wide CLI reads retain the original Space on each message. The bundled skill also documents exact-Space Remote MCP calls for explicit interactive requests.
 
 ## ⚙️ Configuration & Path Resolution Hierarchy
 

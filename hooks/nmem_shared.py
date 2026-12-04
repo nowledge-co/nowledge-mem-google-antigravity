@@ -41,6 +41,77 @@ def emit(payload: dict) -> None:
     sys.stdout.flush()
 
 
+def system_message_step(text: str) -> dict:
+    """One host envelope for startup context, diagnostics and Bridge hints."""
+    return {"systemMessage": {"systemMessage": text}}
+
+
+def _update_space_diagnostic(hook_input: dict, owner: str, fingerprint: str | None) -> bool:
+    conversation_id = hook_input.get("conversationId")
+    if not isinstance(conversation_id, str) or not conversation_id.strip():
+        return fingerprint is not None
+    try:
+        session_dir = resolve_session_dir(
+            hook_input.get("artifactDirectoryPath"), hook_input.get("transcriptPath"), conversation_id
+        )
+        directory = session_dir / ".nmem" if session_dir else get_plugin_storage_dir() / "cache"
+        path = directory / "space_diagnostics.json"
+        key = hashlib.sha256(conversation_id.encode("utf-8")).hexdigest()
+        if fingerprint is None and not path.exists():
+            return False
+        directory.mkdir(parents=True, exist_ok=True)
+        # The lock covers only bounded local metadata, never CLI/network work.
+        with FileLock(path.with_suffix(".lock"), blocking=False):
+            data = {}
+            try:
+                if path.stat().st_size <= 64 * 1024:
+                    loaded = json.loads(path.read_text(encoding="utf-8"))
+                    if isinstance(loaded, dict):
+                        for conversation, active in loaded.items():
+                            if not re.fullmatch(r"[0-9a-f]{64}", conversation) or not isinstance(active, dict):
+                                continue
+                            fingerprints = {
+                                kind: digest
+                                for kind, digest in active.items()
+                                if kind in ("workspace", "mcp")
+                                and isinstance(digest, str)
+                                and re.fullmatch(r"[0-9a-f]{64}", digest)
+                            }
+                            if fingerprints:
+                                data[conversation] = fingerprints
+            except (OSError, ValueError):
+                pass
+            entry = {k: v for k, v in data.get(key, {}).items() if k in ("workspace", "mcp") and isinstance(v, str)}
+            if fingerprint is None:
+                if owner not in entry:
+                    return False
+                del entry[owner]
+                report = False
+            else:
+                if entry.get(owner) == fingerprint:
+                    return False
+                report = fingerprint not in entry.values()
+                entry[owner] = fingerprint
+            data.pop(key, None)
+            if entry:
+                data[key] = entry
+            _write_json_atomic(path, dict(list(data.items())[-128:]))
+            return report
+    except (OSError, ValueError, TypeError, RuntimeError, TimeoutError):
+        # Notification storage never hides an error or grants write admission.
+        return fingerprint is not None
+
+
+def space_diagnostic_steps(hook_input: dict, error: Exception, *, owner: str = "workspace") -> list[dict]:
+    text = format_space_resolution_error(error)
+    fingerprint = hashlib.sha256(text.encode("utf-8")).hexdigest()
+    return [system_message_step(text)] if _update_space_diagnostic(hook_input, owner, fingerprint) else []
+
+
+def clear_space_diagnostic(hook_input: dict, *, owner: str = "workspace") -> None:
+    _update_space_diagnostic(hook_input, owner, None)
+
+
 class SpaceResolutionError(ValueError):
     """Raised when an explicit workspace Space configuration is unsafe to use."""
 
@@ -1422,8 +1493,9 @@ def _is_pid_alive(pid: int) -> bool:
 class FileLock:
     """A simple platform-independent directory/file locking mechanism using exclusive creation and PID ownership checking."""
 
-    def __init__(self, lock_path: Path):
+    def __init__(self, lock_path: Path, *, blocking: bool = True):
         self.lock_path = lock_path
+        self.blocking = blocking
         self.acquired = False
 
     def __enter__(self):
@@ -1452,6 +1524,8 @@ class FileLock:
                             continue
                 except Exception:
                     pass
+                if not self.blocking:
+                    raise TimeoutError(f"Lock is already held: {self.lock_path}")
                 time.sleep(0.1)
                 retries -= 1
         raise TimeoutError(f"Could not acquire lock on {self.lock_path} within timeout.")
@@ -2828,6 +2902,15 @@ def sync_learnings_if_any(
 
     if not space:
         space = resolve_space(workspace_root, validate_explicit=True)
+        # A no-proposal invocation did not verify this Space and cannot clear
+        # its error. Only successful resolution is a recovery transition.
+        clear_space_diagnostic(
+            {
+                "conversationId": conversation_id,
+                "transcriptPath": transcript_path,
+                "artifactDirectoryPath": artifact_directory_path,
+            }
+        )
 
     # Parse learning_proposal.md
     try:

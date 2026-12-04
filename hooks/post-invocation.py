@@ -18,21 +18,19 @@ def main():
         try:
             nmem_shared.validate_workspace_space_configuration(workspace_root)
         except nmem_shared.SpaceResolutionError as error:
-            nmem_shared.emit(
-                {
-                    "injectSteps": [
-                        {"systemMessage": {"systemMessage": nmem_shared.format_space_resolution_error(error)}}
-                    ]
-                }
-            )
+            steps = nmem_shared.space_diagnostic_steps(hook_input, error)
+            nmem_shared.emit({"injectSteps": steps} if steps else {})
             return
+        if workspace_root is not None:
+            nmem_shared.clear_space_diagnostic(hook_input)
         # PostInvocation handler can return injectSteps or terminationBehavior.
         # Check if there are pending unsynced offline sessions or warning signals
         # that should be injected mid-turn.
         unsynced = nmem_shared.get_unsynced_sessions()
         if isinstance(unsynced, dict) and len(unsynced) > 0:
             # Trigger asynchronous background retry only when at least one session is past its backoff window
-            if nmem_shared.has_due_unsynced_sessions(unsynced):
+            has_due_sessions = nmem_shared.has_due_unsynced_sessions(unsynced)
+            if has_due_sessions:
                 nmem_shared.retry_unsynced_sessions_async()
 
             # Throttle warning to at most once per conversation/session to prevent context nag loops
@@ -43,12 +41,17 @@ def main():
                     conversation_id, session_dir=artifact_dir, transcript_path=transcript_path
                 )
                 count = len(unsynced)
+                retry_status = (
+                    "Some sessions are ready for retry. "
+                    if has_due_sessions
+                    else "No pending session is ready for retry. "
+                )
                 msg = (
                     f"[Nowledge Mem Info] There are {count} pending offline session(s) "
-                    "queued in ~/.nowledge-mem/plugins/antigravity/unsynced.json. Background synchronization "
-                    "has been triggered automatically. (Do NOT call trigger_memory_catchup for offline queue sync)."
+                    "queued in ~/.nowledge-mem/plugins/antigravity/unsynced.json. "
+                    f"{retry_status}(Do NOT call trigger_memory_catchup for offline queue sync)."
                 )
-                nmem_shared.emit({"injectSteps": [{"systemMessage": {"systemMessage": msg}}]})
+                nmem_shared.emit({"injectSteps": [nmem_shared.system_message_step(msg)]})
                 return
 
         nmem_shared.emit({})

@@ -137,13 +137,8 @@ def main():
                     conversation_id, transcript_path, artifact_directory_path, space=None, workspace_root=workspace_root
                 )
             except nmem_shared.SpaceResolutionError as error:
-                nmem_shared.emit(
-                    {
-                        "injectSteps": [
-                            {"systemMessage": {"systemMessage": nmem_shared.format_space_resolution_error(error)}}
-                        ]
-                    }
-                )
+                steps = nmem_shared.space_diagnostic_steps(hook_input, error)
+                nmem_shared.emit({"injectSteps": steps} if steps else {})
                 return
             except Exception as e:
                 if os.environ.get("DEBUG") or os.environ.get("NMEM_DEBUG"):
@@ -161,8 +156,9 @@ def main():
         # rather than from the plugin directory used as the hook process cwd.
         try:
             nmem_shared.sync_mcp_config_file(cwd=workspace_root)
+            nmem_shared.clear_space_diagnostic(hook_input, owner="mcp")
         except nmem_shared.SpaceResolutionError as error:
-            inject_steps.append({"systemMessage": {"systemMessage": nmem_shared.format_space_resolution_error(error)}})
+            inject_steps.extend(nmem_shared.space_diagnostic_steps(hook_input, error, owner="mcp"))
         except Exception:
             pass
 
@@ -191,11 +187,10 @@ def main():
                 f"</{startup_context['tag']}>"
             )
             # systemMessage stays in the conversation; ephemeralMessage is dropped after one model call.
-            inject_steps.append({"systemMessage": {"systemMessage": msg}})
+            inject_steps.append(nmem_shared.system_message_step(msg))
         nmem_shared.emit({"injectSteps": inject_steps} if inject_steps else {})
     except nmem_shared.SpaceResolutionError as error:
-        if not inject_steps:
-            inject_steps.append({"systemMessage": {"systemMessage": nmem_shared.format_space_resolution_error(error)}})
+        inject_steps.extend(nmem_shared.space_diagnostic_steps(hook_input, error))
         nmem_shared.emit({"injectSteps": inject_steps} if inject_steps else {})
     except Exception as e:
         if os.environ.get("DEBUG") or os.environ.get("NMEM_DEBUG"):
