@@ -232,11 +232,56 @@ def test_hook_diagnostic_episode_survives_separate_processes(tmp_path):
     assert "configuration error" in first["injectSteps"][0]["systemMessage"]["systemMessage"]
     assert invoke() == {}
     lock = artifact / ".nmem" / "space_diagnostics.lock"
-    lock.write_text(str(os.getpid()), encoding="utf-8")
-    try:
+    with nmem_shared.FileLock(lock):
         declaration.unlink()
         assert invoke() == {}
-    finally:
-        lock.unlink()
     declaration.write_text("", encoding="utf-8")
     assert invoke() == first
+
+
+def test_native_file_lock_excludes_other_process_and_recovers_after_owner_death(tmp_path):
+    import queue
+    import subprocess
+    import threading
+
+    lock_path = tmp_path / "fixture.lock"
+    lock_path.write_text("999999", encoding="utf-8")
+    script = """
+import sys
+from pathlib import Path
+sys.path.insert(0, sys.argv[1])
+from nmem_shared import FileLock
+with FileLock(Path(sys.argv[2])):
+    print("locked", flush=True)
+    sys.stdin.buffer.read(1)
+"""
+    child = subprocess.Popen(
+        [sys.executable, "-c", script, str(Path(__file__).resolve().parents[1] / "hooks"), str(lock_path)],
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        env={**os.environ, "HOME": str(tmp_path), "USERPROFILE": str(tmp_path)},
+        **nmem_shared._windows_no_window_kwargs(),
+    )
+    ready = queue.Queue()
+    reader = threading.Thread(target=lambda: ready.put(child.stdout.readline()), daemon=True)
+    reader.start()
+    try:
+        assert ready.get(timeout=15) == "locked\n"
+        with pytest.raises(TimeoutError), nmem_shared.FileLock(lock_path, blocking=False):
+            pytest.fail("a second process entered")
+        identity = lock_path.stat().st_ino
+        child.kill()
+        child.wait(timeout=5)
+        with nmem_shared.FileLock(lock_path, blocking=False) as recovered:
+            assert recovered.acquired
+            assert lock_path.stat().st_ino == identity
+    finally:
+        if child.poll() is None:
+            child.kill()
+        child.wait(timeout=5)
+        reader.join(timeout=5)
+        child.stdin.close()
+        child.stdout.close()
+        child.stderr.close()

@@ -645,8 +645,7 @@ def test_circuit_breaker_unreachable_fast_fail(mock_urlopen, mock_httpx):
     nmem_shared.reset_backend_unreachable()
 
 
-@patch("nmem_shared._is_pid_alive", return_value=False)
-def test_file_lock_stale_pid_recovery(mock_pid_alive):
+def test_file_lock_stale_file_does_not_block_kernel_ownership():
     with tempfile.TemporaryDirectory() as tmpdir:
         lock_path = Path(tmpdir) / "test.lock"
         lock_path.write_text("999999", encoding="utf-8")
@@ -654,8 +653,9 @@ def test_file_lock_stale_pid_recovery(mock_pid_alive):
         with nmem_shared.FileLock(lock_path) as lock:
             assert lock.acquired is True
             assert lock_path.exists()
-            pid_in_file = lock_path.read_text(encoding="utf-8").strip()
-            assert pid_in_file == str(os.getpid())
+            assert lock_path.read_text(encoding="utf-8") == "999999"
+        with nmem_shared.FileLock(lock_path, blocking=False) as next_owner:
+            assert next_owner.acquired
 
 
 @patch.dict(os.environ, {"NMEM_SPACE": "custom-explicit-space"}, clear=False)
@@ -4292,7 +4292,8 @@ def test_space_diagnostics_remain_visible_when_local_state_cannot_be_written(tmp
     with patch("nmem_shared._write_json_atomic", side_effect=OSError("fixture failure")):
         assert nmem_shared.space_diagnostic_steps(payload, error)
         assert nmem_shared.space_diagnostic_steps(payload, error)
-    assert not (tmp_path / ".nmem" / "space_diagnostics.lock").exists()
+    with nmem_shared.FileLock(tmp_path / ".nmem" / "space_diagnostics.lock", blocking=False):
+        pass
 
 
 def test_space_diagnostic_without_conversation_never_suppresses_another_session(tmp_path):
@@ -4329,13 +4330,12 @@ def test_space_diagnostic_does_not_wait_for_another_hooks_cache_lock(tmp_path):
     directory = tmp_path / ".nmem"
     directory.mkdir()
     lock = directory / "space_diagnostics.lock"
-    lock.write_text(str(os.getpid()), encoding="utf-8")
     payload = {"conversationId": "fixture", "artifactDirectoryPath": str(tmp_path)}
     error = nmem_shared.SpaceResolutionError("fixture configuration error")
-    with patch("nmem_shared.time.sleep", side_effect=AssertionError("diagnostic must not wait")) as sleep:
-        assert nmem_shared.space_diagnostic_steps(payload, error)
-    sleep.assert_not_called()
-    assert lock.read_text() == str(os.getpid())
+    with nmem_shared.FileLock(lock):
+        with patch("nmem_shared.time.sleep", side_effect=AssertionError("diagnostic must not wait")) as sleep:
+            assert nmem_shared.space_diagnostic_steps(payload, error)
+        sleep.assert_not_called()
 
 
 def test_offline_catalog_is_not_workspace_recovery(tmp_path):
@@ -4359,14 +4359,10 @@ def test_recovery_while_cache_lock_held_cannot_hide_recurring_error(tmp_path):
     error = nmem_shared.SpaceResolutionError("fixture configuration error")
     assert nmem_shared.space_diagnostic_steps(payload, error)
     lock = tmp_path / ".nmem" / "space_diagnostics.lock"
-    lock.write_text(str(os.getpid()), encoding="utf-8")
-    try:
+    with nmem_shared.FileLock(lock):
         with patch("nmem_shared.time.sleep", side_effect=AssertionError("recovery must not wait")) as sleep:
             nmem_shared.clear_space_diagnostic(payload)
         sleep.assert_not_called()
-        assert lock.read_text() == str(os.getpid())
-    finally:
-        lock.unlink()
     assert nmem_shared.space_diagnostic_steps(payload, error)
 
 
@@ -4376,11 +4372,8 @@ def test_pending_recovery_is_not_consumed_before_suppression_reset(tmp_path):
     assert nmem_shared.space_diagnostic_steps(payload, error)
     directory = tmp_path / ".nmem"
     lock = directory / "space_diagnostics.lock"
-    lock.write_text(str(os.getpid()), encoding="utf-8")
-    try:
+    with nmem_shared.FileLock(lock):
         nmem_shared.clear_space_diagnostic(payload)
-    finally:
-        lock.unlink()
     marker = directory / "space_diagnostics.invalidate"
     assert marker.exists()
     with patch("nmem_shared._write_json_atomic", side_effect=OSError("fixture reset failure")):
@@ -4397,11 +4390,8 @@ def test_later_recovery_marker_survives_an_invalidation_claim(tmp_path):
     assert nmem_shared.space_diagnostic_steps(payload, error)
     directory = tmp_path / ".nmem"
     lock = directory / "space_diagnostics.lock"
-    lock.write_text(str(os.getpid()), encoding="utf-8")
-    try:
+    with nmem_shared.FileLock(lock):
         nmem_shared.clear_space_diagnostic(payload)
-    finally:
-        lock.unlink()
     marker = directory / "space_diagnostics.invalidate"
     replace = nmem_shared.os.replace
     injected = False
@@ -4448,11 +4438,8 @@ def test_recovery_after_reset_before_marker_claim_remains_pending(tmp_path):
     error = nmem_shared.SpaceResolutionError("fixture configuration error")
     assert nmem_shared.space_diagnostic_steps(payload, error)
     lock = tmp_path / ".nmem" / "space_diagnostics.lock"
-    lock.write_text(str(os.getpid()), encoding="utf-8")
-    try:
+    with nmem_shared.FileLock(lock):
         nmem_shared.clear_space_diagnostic(payload)
-    finally:
-        lock.unlink()
     write = nmem_shared._write_json_atomic
     recovered = False
 
@@ -4489,3 +4476,51 @@ def test_windows_machine_guid_timeout_uses_hardware_identity():
         patch("nmem_shared.uuid.getnode", return_value=123456),
     ):
         assert nmem_shared.get_host_agent_fingerprint() == "antigravity-" + hashlib.sha256(b"123456").hexdigest()[:8]
+
+
+def test_stale_reclaimer_never_enters_with_replacement_owner(tmp_path):
+    lock_path = tmp_path / "fixture.lock"
+    lock_path.write_text("999999", encoding="utf-8")
+    read = Path.read_text
+    replacement = None
+    injected = False
+
+    def read_then_replace(path, *args, **kwargs):
+        nonlocal replacement, injected
+        observed = read(path, *args, **kwargs)
+        if path == lock_path and not injected:
+            injected = True
+            replacement = nmem_shared.FileLock(lock_path, blocking=False)
+            replacement.__enter__()
+        # The stale reclaimer resumes with its original observation.
+        return observed
+
+    try:
+        with (
+            patch.object(Path, "read_text", read_then_replace),
+            patch("nmem_shared._is_pid_alive", return_value=False),
+        ):
+            try:
+                with nmem_shared.FileLock(lock_path, blocking=False):
+                    assert replacement is None or not replacement.acquired
+            except TimeoutError:
+                assert replacement is not None and replacement.acquired
+    finally:
+        if replacement is not None:
+            replacement.__exit__(None, None, None)
+
+
+def test_file_lock_default_wait_retains_bounded_budget(tmp_path):
+    lock_path = tmp_path / "fixture.lock"
+    with nmem_shared.FileLock(lock_path) as holder:
+        with (
+            patch("nmem_shared.time.sleep") as sleep,
+            pytest.raises(TimeoutError),
+            nmem_shared.FileLock(lock_path),
+        ):
+            pytest.fail("a second owner entered")
+        assert sleep.call_count == 25
+        assert all(call.args == (0.1,) for call in sleep.call_args_list)
+        assert holder.acquired
+    with nmem_shared.FileLock(lock_path, blocking=False):
+        pass

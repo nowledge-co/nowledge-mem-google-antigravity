@@ -1531,51 +1531,59 @@ def _is_pid_alive(pid: int) -> bool:
 
 
 class FileLock:
-    """A simple platform-independent directory/file locking mechanism using exclusive creation and PID ownership checking."""
+    """Kernel-owned descriptor lock; the stable rendezvous file is never unlinked."""
 
     def __init__(self, lock_path: Path, *, blocking: bool = True):
         self.lock_path = lock_path
         self.blocking = blocking
         self.acquired = False
+        self._fd: int | None = None
+
+    @staticmethod
+    def _set_lock(fd: int, *, unlock: bool = False) -> None:
+        if os.name == "nt":
+            import msvcrt
+
+            os.lseek(fd, 0, os.SEEK_SET)
+            msvcrt.locking(fd, msvcrt.LK_UNLCK if unlock else msvcrt.LK_NBLCK, 1)
+        else:
+            import fcntl
+
+            fcntl.flock(fd, fcntl.LOCK_UN if unlock else fcntl.LOCK_EX | fcntl.LOCK_NB)
 
     def __enter__(self):
-        retries = 25
-        while retries > 0:
-            try:
-                fd = os.open(str(self.lock_path), os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+        import errno
+
+        if self._fd is not None:
+            raise RuntimeError("Lock instance is already acquired")
+        fd = os.open(str(self.lock_path), os.O_CREAT | os.O_RDWR, 0o600)
+        try:
+            for _ in range(25):
                 try:
-                    os.write(fd, str(os.getpid()).encode("utf-8"))
-                finally:
-                    os.close(fd)
-                self.acquired = True
-                return self
-            except FileExistsError:
-                try:
-                    if self.lock_path.exists():
-                        content = self.lock_path.read_text(encoding="utf-8").strip()
-                        owner_pid = int(content) if content.isdigit() else 0
-                        if owner_pid > 0 and not _is_pid_alive(owner_pid):
-                            # Stale orphan lock from a dead process -> safe to unlink
-                            self.lock_path.unlink(missing_ok=True)
-                            continue
-                        elif owner_pid == 0 and (time.time() - self.lock_path.stat().st_mtime) > 10.0:
-                            # Corrupted or unreadable lock file older than 10s -> safe to unlink
-                            self.lock_path.unlink(missing_ok=True)
-                            continue
-                except Exception:
-                    pass
-                if not self.blocking:
-                    raise TimeoutError(f"Lock is already held: {self.lock_path}")
-                time.sleep(0.1)
-                retries -= 1
-        raise TimeoutError(f"Could not acquire lock on {self.lock_path} within timeout.")
+                    self._set_lock(fd)
+                except OSError as error:
+                    if error.errno not in (errno.EACCES, errno.EAGAIN, errno.EDEADLK):
+                        raise
+                    if not self.blocking:
+                        raise TimeoutError(f"Lock is already held: {self.lock_path}") from error
+                    time.sleep(0.1)
+                else:
+                    self._fd = fd
+                    self.acquired = True
+                    return self
+            raise TimeoutError(f"Could not acquire lock on {self.lock_path} within timeout.")
+        except BaseException:
+            os.close(fd)
+            raise
 
     def __exit__(self, exc_type, exc_val, exc_tb):
-        if self.acquired:
+        fd, self._fd = self._fd, None
+        self.acquired = False
+        if fd is not None:
             try:
-                self.lock_path.unlink(missing_ok=True)
-            except Exception:
-                pass
+                self._set_lock(fd, unlock=True)
+            finally:
+                os.close(fd)
 
 
 def _load_capture_queue(path: Path) -> dict:
