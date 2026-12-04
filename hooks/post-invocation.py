@@ -16,12 +16,12 @@ def main():
         transcript_path = hook_input.get("transcriptPath")
         workspace_root = nmem_shared.activate_hook_workspace(hook_input)
         try:
-            nmem_shared.validate_workspace_space_configuration(workspace_root)
+            configuration_confirmed = nmem_shared.validate_workspace_space_configuration(workspace_root)
         except nmem_shared.SpaceResolutionError as error:
             steps = nmem_shared.space_diagnostic_steps(hook_input, error)
             nmem_shared.emit({"injectSteps": steps} if steps else {})
             return
-        if workspace_root is not None:
+        if configuration_confirmed is True:
             nmem_shared.clear_space_diagnostic(hook_input)
         # PostInvocation handler can return injectSteps or terminationBehavior.
         # Check if there are pending unsynced offline sessions or warning signals

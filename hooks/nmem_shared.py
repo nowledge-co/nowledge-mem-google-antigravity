@@ -50,6 +50,7 @@ def _update_space_diagnostic(hook_input: dict, owner: str, fingerprint: str | No
     conversation_id = hook_input.get("conversationId")
     if not isinstance(conversation_id, str) or not conversation_id.strip():
         return fingerprint is not None
+    path = None
     try:
         session_dir = resolve_session_dir(
             hook_input.get("artifactDirectoryPath"), hook_input.get("transcriptPath"), conversation_id
@@ -62,6 +63,17 @@ def _update_space_diagnostic(hook_input: dict, owner: str, fingerprint: str | No
         directory.mkdir(parents=True, exist_ok=True)
         # The lock covers only bounded local metadata, never CLI/network work.
         with FileLock(path.with_suffix(".lock"), blocking=False):
+            invalidation = path.with_suffix(".invalidate")
+            if invalidation.exists():
+                # Reset suppression before consuming the pending recovery. A
+                # concurrent recovery after the rename creates a new marker.
+                _write_json_atomic(path, {})
+                claimed = path.with_suffix(".invalidated")
+                try:
+                    os.replace(invalidation, claimed)
+                except FileNotFoundError:
+                    pass
+                claimed.unlink(missing_ok=True)
             data = {}
             try:
                 if path.stat().st_size <= 64 * 1024:
@@ -98,6 +110,13 @@ def _update_space_diagnostic(hook_input: dict, owner: str, fingerprint: str | No
             _write_json_atomic(path, dict(list(data.items())[-128:]))
             return report
     except (OSError, ValueError, TypeError, RuntimeError, TimeoutError):
+        if fingerprint is None and path is not None:
+            try:
+                # Recovery cannot wait for another hook's lock. Expire derived
+                # suppression decisions rather than lose this episode boundary.
+                path.with_suffix(".invalidate").touch(exist_ok=True)
+            except OSError:
+                pass
         # Notification storage never hides an error or grants write admission.
         return fingerprint is not None
 
@@ -668,12 +687,12 @@ def _matching_space_ids(space: str, spaces: list[dict]) -> set[str]:
     return matches
 
 
-def _validate_explicit_workspace_space(space: str, target_dir: Path) -> None:
+def _validate_explicit_workspace_space(space: str, target_dir: Path) -> bool:
     existing_spaces = get_existing_spaces()
     if existing_spaces is None:
         # Preserve the explicit destination while offline so session-end can
         # queue it and retry when the backend is reachable.
-        return
+        return False
 
     expected = space.lower()
     for space_obj in existing_spaces:
@@ -684,28 +703,42 @@ def _validate_explicit_workspace_space(space: str, target_dir: Path) -> None:
         if isinstance(aliases, list):
             identifiers.extend(aliases)
         if any(isinstance(value, str) and value.strip().lower() == expected for value in identifiers):
-            return
+            return True
     raise SpaceResolutionError(f"Space '{space}' from {target_dir} is not available on the connected server")
 
 
-def validate_workspace_space_configuration(cwd: str | Path | None) -> None:
-    """Validate a workspace declaration without triggering dynamic inference."""
+def validate_workspace_space_configuration(cwd: str | Path | None) -> bool:
+    """True means conclusive validation; False preserves an offline/unknown declaration."""
+    if cwd is None:
+        return False
     env_space = os.environ.get("NMEM_SPACE", "").strip() or os.environ.get("NMEM_SPACE_ID", "").strip()
     if env_space:
-        return
-    if cwd is None:
-        return
+        return False
     target_dir = Path(cwd).resolve()
     workspace_space = _read_explicit_workspace_space(target_dir)
     if workspace_space:
-        _validate_explicit_workspace_space(workspace_space, target_dir)
+        return _validate_explicit_workspace_space(workspace_space, target_dir)
+    return True
 
 
-def resolve_space(cwd: str | Path | None = None, *, validate_explicit: bool = False) -> str:
-    return _resolve_space_selection(cwd, validate_explicit=validate_explicit) or "default"
+def resolve_space(
+    cwd: str | Path | None = None,
+    *,
+    validate_explicit: bool = False,
+    validation_out: list[bool] | None = None,
+) -> str:
+    return (
+        _resolve_space_selection(cwd, validate_explicit=validate_explicit, validation_out=validation_out) or "default"
+    )
 
 
-def _resolve_space_selection(cwd: str | Path | None, *, validate_explicit: bool = False, mcp_spaces=None) -> str | None:
+def _resolve_space_selection(
+    cwd: str | Path | None,
+    *,
+    validate_explicit: bool = False,
+    mcp_spaces=None,
+    validation_out: list[bool] | None = None,
+) -> str | None:
     """Resolve active space following priority:
     1. Explicit environment variables (NMEM_SPACE or NMEM_SPACE_ID)
     2. Local workspace configuration (<workspace_root>/.config.json)
@@ -716,6 +749,8 @@ def _resolve_space_selection(cwd: str | Path | None, *, validate_explicit: bool 
     7. Dynamically detected space from workspace directory IF it exists on backend
     8. Fallback to 'default' space
     """
+    if validation_out is not None:
+        validation_out[:] = [False]
     cwd = _effective_cwd(cwd)
 
     # 1. Check explicit environment override
@@ -730,8 +765,13 @@ def _resolve_space_selection(cwd: str | Path | None, *, validate_explicit: bool 
     workspace_space = _read_explicit_workspace_space(target_dir)
     if workspace_space:
         if validate_explicit:
-            _validate_explicit_workspace_space(workspace_space, target_dir)
+            confirmed = _validate_explicit_workspace_space(workspace_space, target_dir)
+            if validation_out is not None:
+                validation_out[:] = [confirmed]
         return workspace_space
+    if validation_out is not None:
+        # Removing an invalid declaration is conclusive without a catalog read.
+        validation_out[:] = [True]
 
     # 4. Check plugin root .config.json if distinct from workspace root
     if plugin_root != target_dir:
@@ -2901,16 +2941,17 @@ def sync_learnings_if_any(
         return
 
     if not space:
-        space = resolve_space(workspace_root, validate_explicit=True)
-        # A no-proposal invocation did not verify this Space and cannot clear
-        # its error. Only successful resolution is a recovery transition.
-        clear_space_diagnostic(
-            {
-                "conversationId": conversation_id,
-                "transcriptPath": transcript_path,
-                "artifactDirectoryPath": artifact_directory_path,
-            }
-        )
+        validation: list[bool] = []
+        space = resolve_space(workspace_root, validate_explicit=True, validation_out=validation)
+        # A no-proposal or offline invocation cannot establish recovery.
+        if validation == [True]:
+            clear_space_diagnostic(
+                {
+                    "conversationId": conversation_id,
+                    "transcriptPath": transcript_path,
+                    "artifactDirectoryPath": artifact_directory_path,
+                }
+            )
 
     # Parse learning_proposal.md
     try:

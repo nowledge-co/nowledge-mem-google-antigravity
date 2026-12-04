@@ -207,7 +207,12 @@ def test_hook_diagnostic_episode_survives_separate_processes(tmp_path):
     first = invoke()
     assert "configuration error" in first["injectSteps"][0]["systemMessage"]["systemMessage"]
     assert invoke() == {}
-    declaration.unlink()
-    assert invoke() == {}
+    lock = artifact / ".nmem" / "space_diagnostics.lock"
+    lock.write_text(str(os.getpid()), encoding="utf-8")
+    try:
+        declaration.unlink()
+        assert invoke() == {}
+    finally:
+        lock.unlink()
     declaration.write_text("", encoding="utf-8")
     assert invoke() == first
