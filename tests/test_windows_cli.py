@@ -157,12 +157,25 @@ def test_machine_guid_fallback_runs_real_powershell_hidden():
     import subprocess
 
     native_check_output = subprocess.check_output
+    failures = []
+
+    def observe_fallback(*args, **kwargs):
+        try:
+            result = native_check_output(*args, **kwargs)
+        except Exception as error:
+            # Exception prose/output may contain host data; retain only type/status.
+            failures.append((type(error).__name__, getattr(error, "returncode", None)))
+            raise
+        if not result.strip():
+            failures.append(("empty_output", None))
+        return result
+
     with (
         patch.dict(sys.modules, {"winreg": None}),
-        patch("subprocess.check_output", wraps=native_check_output) as call,
+        patch("subprocess.check_output", side_effect=observe_fallback) as call,
     ):
         # Do not persist or print the machine identifier.
-        assert nmem_shared._get_windows_machine_guid()
+        assert nmem_shared._get_windows_machine_guid(), failures
     call.assert_called_once()
     assert call.call_args.kwargs["creationflags"] & subprocess.CREATE_NO_WINDOW
 

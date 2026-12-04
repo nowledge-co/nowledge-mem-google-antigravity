@@ -4211,6 +4211,13 @@ def test_learning_space_error_recovery_requires_actual_space_resolution(tmp_path
         session_start.main()
         (artifact / "proposal.tmp").rename(artifact / "learning_proposal.md")
         session_start.main()
+        # A proposal in a hook without workspace identity must not establish
+        # recovery through the process directory's absent declaration.
+        payload.pop("workspacePaths")
+        with patch("nmem_shared.Path.cwd", return_value=tmp_path):
+            session_start.main()
+        payload["workspacePaths"] = [str(workspace)]
+        session_start.main()
         catalog.return_value = None
         session_start.main()
         catalog.return_value = []
@@ -4221,6 +4228,8 @@ def test_learning_space_error_recovery_requires_actual_space_resolution(tmp_path
         session_start.main()
     assert [bool(call.args[0].get("injectSteps")) for call in emit.call_args_list] == [
         True,
+        False,
+        False,
         False,
         False,
         False,
@@ -4398,4 +4407,26 @@ def test_later_recovery_marker_survives_an_invalidation_claim(tmp_path):
     assert injected and marker.exists()
     assert nmem_shared.space_diagnostic_steps(payload, error)
     assert not marker.exists()
+    assert nmem_shared.space_diagnostic_steps(payload, error) == []
+
+
+def test_recovery_during_first_diagnostic_publication_is_retained(tmp_path):
+    payload = {"conversationId": "fixture", "artifactDirectoryPath": str(tmp_path)}
+    error = nmem_shared.SpaceResolutionError("fixture configuration error")
+    write = nmem_shared._write_json_atomic
+    recovered = False
+
+    def recover_before_first_publication(path, data):
+        nonlocal recovered
+        if not recovered:
+            recovered = True
+            assert not path.exists()
+            with patch("nmem_shared.time.sleep", side_effect=AssertionError("recovery must not wait")):
+                nmem_shared.clear_space_diagnostic(payload)
+        write(path, data)
+
+    with patch("nmem_shared._write_json_atomic", side_effect=recover_before_first_publication):
+        assert nmem_shared.space_diagnostic_steps(payload, error)
+    assert recovered
+    assert nmem_shared.space_diagnostic_steps(payload, error)
     assert nmem_shared.space_diagnostic_steps(payload, error) == []

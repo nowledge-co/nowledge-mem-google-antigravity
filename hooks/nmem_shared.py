@@ -58,8 +58,6 @@ def _update_space_diagnostic(hook_input: dict, owner: str, fingerprint: str | No
         directory = session_dir / ".nmem" if session_dir else get_plugin_storage_dir() / "cache"
         path = directory / "space_diagnostics.json"
         key = hashlib.sha256(conversation_id.encode("utf-8")).hexdigest()
-        if fingerprint is None and not path.exists():
-            return False
         directory.mkdir(parents=True, exist_ok=True)
         # The lock covers only bounded local metadata, never CLI/network work.
         with FileLock(path.with_suffix(".lock"), blocking=False):
@@ -769,8 +767,9 @@ def _resolve_space_selection(
             if validation_out is not None:
                 validation_out[:] = [confirmed]
         return workspace_space
-    if validation_out is not None:
-        # Removing an invalid declaration is conclusive without a catalog read.
+    if validation_out is not None and cwd is not None:
+        # Only an identified workspace can prove its declaration was removed.
+        # Process-cwd fallback remains selection evidence, not recovery evidence.
         validation_out[:] = [True]
 
     # 4. Check plugin root .config.json if distinct from workspace root
