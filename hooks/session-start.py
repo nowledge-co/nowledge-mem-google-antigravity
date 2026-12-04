@@ -138,7 +138,11 @@ def main():
                 )
             except nmem_shared.SpaceResolutionError as error:
                 nmem_shared.emit(
-                    {"injectSteps": [{"ephemeralMessage": nmem_shared.format_space_resolution_error(error)}]}
+                    {
+                        "injectSteps": [
+                            {"systemMessage": {"systemMessage": nmem_shared.format_space_resolution_error(error)}}
+                        ]
+                    }
                 )
                 return
             except Exception as e:
@@ -158,7 +162,7 @@ def main():
         try:
             nmem_shared.sync_mcp_config_file(cwd=workspace_root)
         except nmem_shared.SpaceResolutionError as error:
-            inject_steps.append({"ephemeralMessage": nmem_shared.format_space_resolution_error(error)})
+            inject_steps.append({"systemMessage": {"systemMessage": nmem_shared.format_space_resolution_error(error)}})
         except Exception:
             pass
 
@@ -168,11 +172,12 @@ def main():
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.DEVNULL,
                 start_new_session=True,
+                **nmem_shared._windows_no_window_kwargs(),
             )
         except Exception:
             pass
 
-        if hook_input.get("parentConversationId") or hook_input.get("isSubagent") is True:
+        if nmem_shared.is_subagent_conversation(hook_input):
             nmem_shared.emit({"injectSteps": inject_steps} if inject_steps else {})
             return
 

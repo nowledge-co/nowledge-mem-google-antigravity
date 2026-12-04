@@ -57,6 +57,8 @@ flowchart TD
   2. If Context Bundle is unavailable, falls back to `/working-memory`.
   3. Emits `injectSteps` with one `systemMessage` step containing a `<nowledge_context_bundle>` block. A `systemMessage` stays in the conversation for later model calls and turns; the deprecated `ephemeralMessage` is dropped after the first model call.
   4. Launches a background retry daemon (`python3 session-start.py --retry-only`) to flush any pending unsynced sessions from `~/.nowledge-mem/plugins/antigravity/unsynced.json`.
+- **Windows process policy**: startup retry and the MachineGuid PowerShell fallback both use `_windows_no_window_kwargs()`, matching existing CLI/background-worker launches. Other platforms receive no Windows-only flags.
+- **Diagnostic output**: startup, learning-proposal and post-invocation errors/offline warnings use `{"systemMessage": {"systemMessage": text}}`. Offline warnings retain their per-conversation throttle; this does not inject startup context on each model call.
 - **PreInvocation trigger** (`session-start --pre-invocation`): runs before every model call. It syncs approved `learning_proposal.md` artifacts and never injects the startup context. `invocationNum` in its payload restarts at `0` on every user turn, so it cannot identify the first turn of a conversation.
 
 ### 2. PreToolUse Gate Hook (`hooks/nmem-gate.py`)
@@ -81,7 +83,8 @@ flowchart TD
   3. Throttles warning notifications to at most once per conversation session (`should_emit_unsynced_warning`), emitting `injectSteps` with an informational message clarifying that background sync is in progress and `trigger_memory_catchup` is not required. Session warning state is tracked locally in `<session_dir>/.nmem/warning_history.json`.
 
 ### 4. Stop Hook (`hooks/session-end.py`)
-- **Trigger**: Runs when the Antigravity session terminates.
+- **Trigger**: Runs after assistant turns, including intermediate Stop events; Stop is not a session-end signal.
+- **Ownership**: `parentConversationId` or `isSubagent: true` marks a child conversation. The shared predicate used by startup and Stop rejects child capture before workspace/connection resolution, transcript reads, offline queueing, or learning writes. Root conversations retain incremental capture on every idle Stop, including short conversations; no wall-clock cooldown may drop a final update. Capture persistence and backend distillation scheduling are separate responsibilities.
 - **Execution Flow**:
   1. Reads `conversationId`, `transcriptPath`, and `fullyIdle` from stdin.
   2. If `fullyIdle: false` (background tasks still running), skips thread capture and defers to the final idle stop.

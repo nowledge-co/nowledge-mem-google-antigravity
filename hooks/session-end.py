@@ -99,6 +99,11 @@ def transcript_messages(path):
 
 def main():
     hook_input = nmem_shared.read_hook_input()
+    # Stop runs after assistant turns, including child tasks; children do not
+    # own a captured user conversation or any capture-connection side effects.
+    if nmem_shared.is_subagent_conversation(hook_input):
+        nmem_shared.emit({})
+        return
     conversation_id = hook_input.get("conversationId")
     transcript_path = hook_input.get("transcriptPath")
     artifact_directory_path = hook_input.get("artifactDirectoryPath")

@@ -812,7 +812,7 @@ def test_post_invocation_surfaces_invalid_workspace_space(tmp_path):
     ):
         post_invocation.main()
 
-    message = mock_emit.call_args.args[0]["injectSteps"][0]["ephemeralMessage"]
+    message = mock_emit.call_args.args[0]["injectSteps"][0]["systemMessage"]["systemMessage"]
     assert "missing-space" in message
     assert "not available" in message
 
@@ -1661,8 +1661,8 @@ def test_post_invocation_injects_warning_when_unsynced_exists(
     mock_emit.assert_called_once()
     payload = mock_emit.call_args[0][0]
     assert "injectSteps" in payload
-    assert "pending offline session(s)" in payload["injectSteps"][0]["ephemeralMessage"]
-    assert "Do NOT call trigger_memory_catchup" in payload["injectSteps"][0]["ephemeralMessage"]
+    assert "pending offline session(s)" in payload["injectSteps"][0]["systemMessage"]["systemMessage"]
+    assert "Do NOT call trigger_memory_catchup" in payload["injectSteps"][0]["systemMessage"]["systemMessage"]
 
 
 @patch("nmem_shared.retry_unsynced_sessions_async")
@@ -3281,7 +3281,7 @@ def test_hook_mcp_sync_refusal_keeps_startup_context_and_skips_tool_rounds(initi
         read_context.assert_called_once()
         retry.assert_called_once()
         steps = emit.call_args.args[0]["injectSteps"]
-        assert "catalog unavailable" in steps[0]["ephemeralMessage"]
+        assert "catalog unavailable" in steps[0]["systemMessage"]["systemMessage"]
         assert "local context" in steps[1]["systemMessage"]["systemMessage"]
     else:
         sync.assert_not_called()
@@ -4053,3 +4053,101 @@ def test_sync_mcp_config_defers_to_jsonc_bom_and_disabled_host_config(tmp_path, 
 
     assert nmem_shared.sync_mcp_config_file(str(plugin_cfg), cwd=tmp_path) is True
     assert json.loads(plugin_cfg.read_text(encoding="utf-8")) == {"mcpServers": {}}
+
+
+@pytest.mark.parametrize("child", [{"parentConversationId": "parent"}, {"isSubagent": True}])
+def test_stop_child_does_not_resolve_workspace_or_capture(child):
+    payload = {"conversationId": "child", "transcriptPath": "child.jsonl", "fullyIdle": True, **child}
+    with (
+        patch("nmem_shared.read_hook_input", return_value=payload),
+        patch("nmem_shared.activate_hook_workspace") as workspace,
+        patch("nmem_shared.pin_capture_connection") as connection,
+        patch("session_end.capture") as capture,
+        patch("nmem_shared.emit") as emit,
+    ):
+        session_end.main()
+    workspace.assert_not_called()
+    connection.assert_not_called()
+    capture.assert_not_called()
+    emit.assert_called_once_with({})
+
+
+def test_stop_root_preserves_short_conversation_and_immediate_updates(tmp_path):
+    transcript = tmp_path / "transcript.jsonl"
+    payload = {
+        "conversationId": "root",
+        "transcriptPath": str(transcript),
+        "fullyIdle": True,
+        "parentConversationId": None,
+        "isSubagent": False,
+    }
+    rows = [{"source": "USER_EXPLICIT", "content": "Remember this"}]
+    with (
+        patch("nmem_shared.read_hook_input", return_value=payload),
+        patch("nmem_shared.resolve_space", return_value="fixture-space"),
+        patch("nmem_shared.get_host_agent_fingerprint", return_value="fixture-host"),
+        patch("nmem_shared.sync_thread_capture", return_value=(True, True)) as sync,
+        patch("nmem_shared.sync_learnings_if_any"),
+        patch("nmem_shared.save_unsynced_session") as queue,
+        patch("nmem_shared.emit") as emit,
+    ):
+        transcript.write_text("\n".join(map(json.dumps, rows)), encoding="utf-8")
+        session_end.main()
+        rows.append({"source": "MODEL", "type": "PLANNER_RESPONSE", "content": "Saved"})
+        transcript.write_text("\n".join(map(json.dumps, rows)), encoding="utf-8")
+        session_end.main()
+    assert sync.call_count == 2
+    assert sync.call_args_list[0].args[2] == [{"role": "user", "content": "Remember this"}]
+    assert sync.call_args_list[1].args[2] == [
+        {"role": "user", "content": "Remember this"},
+        {"role": "assistant", "content": "Saved"},
+    ]
+    assert all(call.args[0] == "root" and call.args[3] == "fixture-space" for call in sync.call_args_list)
+    queue.assert_not_called()
+    assert emit.call_count == 2
+
+
+@pytest.mark.parametrize("platform", ["win32", "darwin"])
+def test_startup_retry_uses_platform_no_window_policy(platform):
+    with (
+        patch("nmem_shared.read_hook_input", return_value={"conversationId": "fixture"}),
+        patch("nmem_shared.activate_hook_workspace", return_value=None),
+        patch("nmem_shared.sync_host_skills_async"),
+        patch("nmem_shared.sync_mcp_config_file"),
+        patch("session_start.read_startup_context", return_value=None),
+        patch("nmem_shared.emit"),
+        patch("subprocess.Popen") as spawn,
+        patch.object(sys, "argv", ["session-start.py"]),
+        patch.object(sys, "platform", platform),
+    ):
+        session_start.main()
+    spawn.assert_called_once()
+    assert spawn.call_args.args[0] == [sys.executable, session_start.__file__, "--retry-only"]
+    assert spawn.call_args.kwargs.get("creationflags") == (0x08000000 if platform == "win32" else None)
+    assert spawn.call_args.kwargs["start_new_session"] is True
+
+
+@pytest.mark.parametrize("platform", ["win32", "darwin"])
+def test_windows_guid_fallback_uses_platform_no_window_policy(platform):
+    with (
+        patch.dict(sys.modules, {"winreg": None}),
+        patch.object(sys, "platform", platform),
+        patch("subprocess.check_output", return_value="fixture-guid\n") as spawn,
+    ):
+        assert nmem_shared._get_windows_machine_guid() == "fixture-guid"
+    spawn.assert_called_once()
+    assert spawn.call_args.args[0][0] == "powershell.exe"
+    assert spawn.call_args.kwargs.get("creationflags") == (0x08000000 if platform == "win32" else None)
+
+
+def test_pre_invocation_space_error_uses_persistent_diagnostic():
+    with (
+        patch("nmem_shared.read_hook_input", return_value={"conversationId": "fixture"}),
+        patch("nmem_shared.activate_hook_workspace", return_value=None),
+        patch("nmem_shared.sync_learnings_if_any", side_effect=nmem_shared.SpaceResolutionError("fixture error")),
+        patch("nmem_shared.emit") as emit,
+        patch.object(sys, "argv", ["session-start.py", "--pre-invocation"]),
+    ):
+        session_start.main()
+    emit.assert_called_once()
+    assert "fixture error" in emit.call_args.args[0]["injectSteps"][0]["systemMessage"]["systemMessage"]

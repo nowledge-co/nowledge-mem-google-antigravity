@@ -108,3 +108,60 @@ with store.with_suffix('.calls').open('a') as file:
         "messages": messages,
     }
     assert store.with_suffix(".calls").read_text().splitlines() == ["create", "show", "show"]
+
+
+@pytest.mark.skipif(os.name != "nt", reason="requires Windows CreateProcess")
+def test_session_start_retry_runs_hidden_with_real_windows_process(tmp_path, monkeypatch):
+    import importlib.util
+    import subprocess
+
+    root = Path(__file__).resolve().parents[1]
+    spec = importlib.util.spec_from_file_location("windows_session_start", root / "hooks" / "session-start.py")
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("USERPROFILE", str(tmp_path))
+    monkeypatch.setenv("NMEM_IGNORE_HOST_CONFIG", "1")
+    monkeypatch.setattr(nmem_shared, "read_hook_input", lambda: {"conversationId": "fixture"})
+    monkeypatch.setattr(nmem_shared, "activate_hook_workspace", lambda payload: None)
+    monkeypatch.setattr(nmem_shared, "sync_host_skills_async", lambda: None)
+    monkeypatch.setattr(nmem_shared, "sync_mcp_config_file", lambda **kwargs: None)
+    monkeypatch.setattr(module, "read_startup_context", lambda workspace: None)
+    replies = []
+    monkeypatch.setattr(nmem_shared, "emit", replies.append)
+    monkeypatch.setattr(sys, "argv", [str(root / "hooks" / "session-start.py")])
+    native_popen = subprocess.Popen
+    children = []
+
+    def spawn(*args, **kwargs):
+        assert kwargs["creationflags"] & subprocess.CREATE_NO_WINDOW
+        child = native_popen(*args, **kwargs)
+        children.append(child)
+        return child
+
+    monkeypatch.setattr(subprocess, "Popen", spawn)
+    try:
+        module.main()
+        assert len(children) == 1
+        assert children[0].wait(timeout=15) == 0
+        assert replies == [{}]
+    finally:
+        for child in children:
+            if child.poll() is None:
+                child.kill()
+                child.wait(timeout=5)
+
+
+@pytest.mark.skipif(os.name != "nt", reason="requires native Windows PowerShell")
+def test_machine_guid_fallback_runs_real_powershell_hidden():
+    import subprocess
+
+    native_check_output = subprocess.check_output
+    with (
+        patch.dict(sys.modules, {"winreg": None}),
+        patch("subprocess.check_output", wraps=native_check_output) as call,
+    ):
+        # Do not persist or print the machine identifier.
+        assert nmem_shared._get_windows_machine_guid()
+    call.assert_called_once()
+    assert call.call_args.kwargs["creationflags"] & subprocess.CREATE_NO_WINDOW

@@ -25,6 +25,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+- Ignore child-agent Stop events when capturing conversations. Keep short main conversations and later replies synchronized.
+- Hide Windows startup retry and machine-identity fallback processes, and retain offline/configuration diagnostics as persistent system messages.
+
 ## [0.1.7]
 
 - Fix Windows CLI fallback and UTF-8 status output, verify scoped capture readback, and use the current startup context routes.

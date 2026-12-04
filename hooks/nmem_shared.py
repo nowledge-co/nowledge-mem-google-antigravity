@@ -195,6 +195,7 @@ def _get_windows_machine_guid() -> str:
             stderr=subprocess.DEVNULL,
             text=True,
             timeout=2.0,
+            **_windows_no_window_kwargs(),
         )
         if out.strip():
             return out.strip()
@@ -236,6 +237,10 @@ def _get_linux_machine_id() -> str:
             except Exception:
                 pass
     return ""
+
+
+def is_subagent_conversation(hook_input: dict) -> bool:
+    return bool(hook_input.get("parentConversationId")) or hook_input.get("isSubagent") is True
 
 
 def _windows_no_window_kwargs() -> dict[str, int]:

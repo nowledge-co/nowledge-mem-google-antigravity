@@ -18,7 +18,13 @@ def main():
         try:
             nmem_shared.validate_workspace_space_configuration(workspace_root)
         except nmem_shared.SpaceResolutionError as error:
-            nmem_shared.emit({"injectSteps": [{"ephemeralMessage": nmem_shared.format_space_resolution_error(error)}]})
+            nmem_shared.emit(
+                {
+                    "injectSteps": [
+                        {"systemMessage": {"systemMessage": nmem_shared.format_space_resolution_error(error)}}
+                    ]
+                }
+            )
             return
         # PostInvocation handler can return injectSteps or terminationBehavior.
         # Check if there are pending unsynced offline sessions or warning signals
@@ -42,7 +48,7 @@ def main():
                     "queued in ~/.nowledge-mem/plugins/antigravity/unsynced.json. Background synchronization "
                     "has been triggered automatically. (Do NOT call trigger_memory_catchup for offline queue sync)."
                 )
-                nmem_shared.emit({"injectSteps": [{"ephemeralMessage": msg}]})
+                nmem_shared.emit({"injectSteps": [{"systemMessage": {"systemMessage": msg}}]})
                 return
 
         nmem_shared.emit({})
