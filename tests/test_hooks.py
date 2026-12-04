@@ -4218,6 +4218,15 @@ def test_learning_space_error_recovery_requires_actual_space_resolution(tmp_path
             session_start.main()
         payload["workspacePaths"] = [str(workspace)]
         session_start.main()
+        # A valid declaration in the fallback directory is still not A's recovery.
+        payload.pop("workspacePaths")
+        (tmp_path / ".nmemspace").write_text("fallback-space", encoding="utf-8")
+        catalog.return_value = [{"id": "fallback-space"}]
+        with patch("nmem_shared.Path.cwd", return_value=tmp_path):
+            session_start.main()
+        payload["workspacePaths"] = [str(workspace)]
+        catalog.return_value = []
+        session_start.main()
         catalog.return_value = None
         session_start.main()
         catalog.return_value = []
@@ -4228,6 +4237,8 @@ def test_learning_space_error_recovery_requires_actual_space_resolution(tmp_path
         session_start.main()
     assert [bool(call.args[0].get("injectSteps")) for call in emit.call_args_list] == [
         True,
+        False,
+        False,
         False,
         False,
         False,
@@ -4374,9 +4385,9 @@ def test_pending_recovery_is_not_consumed_before_suppression_reset(tmp_path):
     assert marker.exists()
     with patch("nmem_shared._write_json_atomic", side_effect=OSError("fixture reset failure")):
         assert nmem_shared.space_diagnostic_steps(payload, error)
-    assert marker.exists()
+    assert marker.exists() or marker.with_suffix(".invalidated").exists()
     assert nmem_shared.space_diagnostic_steps(payload, error)
-    assert not marker.exists()
+    assert not marker.exists() and not marker.with_suffix(".invalidated").exists()
     assert nmem_shared.space_diagnostic_steps(payload, error) == []
 
 
@@ -4430,3 +4441,51 @@ def test_recovery_during_first_diagnostic_publication_is_retained(tmp_path):
     assert recovered
     assert nmem_shared.space_diagnostic_steps(payload, error)
     assert nmem_shared.space_diagnostic_steps(payload, error) == []
+
+
+def test_recovery_after_reset_before_marker_claim_remains_pending(tmp_path):
+    payload = {"conversationId": "fixture", "artifactDirectoryPath": str(tmp_path)}
+    error = nmem_shared.SpaceResolutionError("fixture configuration error")
+    assert nmem_shared.space_diagnostic_steps(payload, error)
+    lock = tmp_path / ".nmem" / "space_diagnostics.lock"
+    lock.write_text(str(os.getpid()), encoding="utf-8")
+    try:
+        nmem_shared.clear_space_diagnostic(payload)
+    finally:
+        lock.unlink()
+    write = nmem_shared._write_json_atomic
+    recovered = False
+
+    def recover_after_reset(path, data):
+        nonlocal recovered
+        write(path, data)
+        if not recovered and data == {}:
+            recovered = True
+            nmem_shared.clear_space_diagnostic(payload)
+
+    with patch("nmem_shared._write_json_atomic", side_effect=recover_after_reset):
+        assert nmem_shared.space_diagnostic_steps(payload, error)
+    assert recovered
+    assert nmem_shared.space_diagnostic_steps(payload, error)
+    assert nmem_shared.space_diagnostic_steps(payload, error) == []
+
+
+def test_windows_machine_guid_extracts_controlled_success():
+    with (
+        patch.dict(sys.modules, {"winreg": None}),
+        patch("subprocess.check_output", return_value="  fixture-machine-id\n"),
+    ):
+        assert nmem_shared._get_windows_machine_guid() == "fixture-machine-id"
+
+
+def test_windows_machine_guid_timeout_uses_hardware_identity():
+    import hashlib
+
+    with (
+        patch.object(sys, "platform", "win32"),
+        patch.dict(sys.modules, {"winreg": None}),
+        patch("nmem_shared._extract_overlay_id", return_value=None),
+        patch("subprocess.check_output", side_effect=subprocess.TimeoutExpired("fixture", 2.0)),
+        patch("nmem_shared.uuid.getnode", return_value=123456),
+    ):
+        assert nmem_shared.get_host_agent_fingerprint() == "antigravity-" + hashlib.sha256(b"123456").hexdigest()[:8]

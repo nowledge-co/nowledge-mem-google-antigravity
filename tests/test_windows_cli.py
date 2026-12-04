@@ -157,7 +157,14 @@ def test_machine_guid_fallback_runs_real_powershell_hidden():
     import subprocess
 
     native_check_output = subprocess.check_output
+    native_popen = subprocess.Popen
     failures = []
+    launches = []
+
+    def launch_native(*args, **kwargs):
+        process = native_popen(*args, **kwargs)
+        launches.append((process.pid > 0, kwargs.get("creationflags", 0)))
+        return process
 
     def observe_fallback(*args, **kwargs):
         try:
@@ -173,9 +180,13 @@ def test_machine_guid_fallback_runs_real_powershell_hidden():
     with (
         patch.dict(sys.modules, {"winreg": None}),
         patch("subprocess.check_output", side_effect=observe_fallback) as call,
+        patch("subprocess.Popen", side_effect=launch_native),
     ):
-        # Do not persist or print the machine identifier.
-        assert nmem_shared._get_windows_machine_guid(), failures
+        # A bounded native timeout is permitted by the caller's identity fallback.
+        # Command failures and empty successful output still fail this native guard.
+        assert nmem_shared._get_windows_machine_guid() or failures == [("TimeoutExpired", None)], failures
+    assert len(launches) == 1 and launches[0][0]
+    assert launches[0][1] & subprocess.CREATE_NO_WINDOW
     call.assert_called_once()
     assert call.call_args.kwargs["creationflags"] & subprocess.CREATE_NO_WINDOW
 

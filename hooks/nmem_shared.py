@@ -62,15 +62,16 @@ def _update_space_diagnostic(hook_input: dict, owner: str, fingerprint: str | No
         # The lock covers only bounded local metadata, never CLI/network work.
         with FileLock(path.with_suffix(".lock"), blocking=False):
             invalidation = path.with_suffix(".invalidate")
+            claimed = path.with_suffix(".invalidated")
             if invalidation.exists():
-                # Reset suppression before consuming the pending recovery. A
-                # concurrent recovery after the rename creates a new marker.
-                _write_json_atomic(path, {})
-                claimed = path.with_suffix(".invalidated")
+                # Claim before reset so recovery arriving during reset leaves
+                # a new pending marker. The claim survives a failed reset.
                 try:
                     os.replace(invalidation, claimed)
                 except FileNotFoundError:
                     pass
+            if claimed.exists():
+                _write_json_atomic(path, {})
                 claimed.unlink(missing_ok=True)
             data = {}
             try:
@@ -2942,8 +2943,8 @@ def sync_learnings_if_any(
     if not space:
         validation: list[bool] = []
         space = resolve_space(workspace_root, validate_explicit=True, validation_out=validation)
-        # A no-proposal or offline invocation cannot establish recovery.
-        if validation == [True]:
+        # Offline resolution or process-cwd fallback cannot establish recovery.
+        if workspace_root is not None and validation == [True]:
             clear_space_diagnostic(
                 {
                     "conversationId": conversation_id,
