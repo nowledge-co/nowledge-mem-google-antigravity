@@ -13,16 +13,11 @@ def main():
     context = os.environ.get("NMEM_AGENT_CONTEXT", "").strip()
     output = {}
     if enabled and context:
-        output = {
-            "injectSteps": [
-                {
-                    "systemMessage": (
-                        "Nowledge Bridge inbox check requested. Use nmem-bridge-chat to inspect the approved "
-                        "NMEM_AGENT_CONTEXT with the CLI and check one page in its exact Space. "
-                        "Stop if verification fails. This startup check is CLI-only. "
-                        + bridge_session_hint("antigravity", payload.get("conversationId"))
-                    )
-                }
-            ]
-        }
+        hint = (
+            "Nowledge Bridge inbox check requested. Use nmem-bridge-chat to inspect the approved "
+            "NMEM_AGENT_CONTEXT with the CLI and check one page in its exact Space. "
+            "Stop if verification fails. This startup check is CLI-only. "
+            + bridge_session_hint("antigravity", payload.get("conversationId"))
+        )
+        output = {"injectSteps": [nmem_shared.system_message_step(hint)]}
     print(json.dumps(output))

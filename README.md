@@ -17,6 +17,8 @@ The bundled memory rule uses `trigger: always_on` so Antigravity applies its gui
 
 On Windows, the plugin uses HTTP first. If it needs the CLI, the native `nmem.exe` supports longer transcripts than the `nmem.cmd` launcher. If a transcript exceeds the Windows process command-line limit or its saved identity cannot be verified, it stays in the offline queue. Restore the original Mem connection to retry it over HTTP.
 
+Automatic conversation capture follows the main conversation. Child-agent Stop events are ignored; short main conversations and later replies still sync normally. Offline and configuration diagnostics remain available in the conversation. Repeated configuration errors are reported once until they change or recovery is confirmed, and offline warnings distinguish sessions ready for retry from those still waiting. Background retry processes use hidden-window flags on Windows. Shared local metadata writes use process-owned native locks that release when their owner exits. See [Architecture](ARCHITECTURE.md) for the release-time lock-protocol upgrade qualification.
+
 ## Requirements
 
 - [Google Antigravity 2.0](https://antigravity.google)

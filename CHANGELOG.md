@@ -25,6 +25,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+- Use native descriptor locks for shared hook metadata so stale PID observations cannot admit overlapping writers.
+
+- Ignore child-agent Stop events when capturing conversations. Keep short main conversations and later replies synchronized.
+- Hide Windows startup retry and machine-identity fallback processes. Keep diagnostics and Bridge hints in the supported system-message format, suppress repeated configuration errors, and report offline retry state accurately.
+
 ## [0.1.7]
 
 - Fix Windows CLI fallback and UTF-8 status output, verify scoped capture readback, and use the current startup context routes.
