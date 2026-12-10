@@ -3518,7 +3518,9 @@ def _clear_bridge_env(monkeypatch):
         monkeypatch.delenv(key, raising=False)
 
 
-def _sample_antigravity_prepare_reply(conversation_id="conv-auto-1", contact="nowledgemem://mailbox/019b2334-5678-7123-8123-123456789abc"):
+def _sample_antigravity_prepare_reply(
+    conversation_id="conv-auto-1", contact="nowledgemem://mailbox/019b2334-5678-7123-8123-123456789abc"
+):
     selection = {
         "scope": {
             "store_id": "store",
@@ -3640,11 +3642,13 @@ def test_bridge_start_legacy_cli_json_bad_arguments_falls_back_and_reports_statu
             return subprocess.CompletedProcess(
                 ["nmem", *args],
                 2,
-                json.dumps({
-                    "error": "bad_arguments",
-                    "invalid_arg": "--cloud-only",
-                    "message": "error: unexpected argument '--cloud-only' found",
-                }),
+                json.dumps(
+                    {
+                        "error": "bad_arguments",
+                        "invalid_arg": "--cloud-only",
+                        "message": "error: unexpected argument '--cloud-only' found",
+                    }
+                ),
                 "",
             )
         if args == ["--json", "status"]:
@@ -3813,7 +3817,9 @@ def test_bridge_start_skips_local_backend_and_subagents_and_opt_out_and_fits_hoo
         lambda args, **kw: subprocess.CompletedProcess(
             ["nmem", *args],
             0,
-            json.dumps({"schema_version": 1, "backend": "local", "state": "skipped_local_backend", "delivery_ready": None}),
+            json.dumps(
+                {"schema_version": 1, "backend": "local", "state": "skipped_local_backend", "delivery_ready": None}
+            ),
             "",
         ),
     )
