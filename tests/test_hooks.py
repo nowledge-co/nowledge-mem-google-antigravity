@@ -1918,10 +1918,25 @@ HOOK_FALLBACKS = [
 
 @pytest.mark.parametrize(
     ("enabled", "context", "expects_hint"),
-    [("1", "approved-role", True), ("1", " ", False), ("0", "approved-role", False), ("", "", False)],
+    [
+        (None, "approved-role", True),
+        ("", "approved-role", True),
+        ("1", "approved-role", True),
+        ("true", "approved-role", True),
+        ("1", " ", False),
+        (None, "", False),
+        ("0", "approved-role", False),
+        ("false", "approved-role", False),
+        ("FALSE", "approved-role", False),
+        ("no", "approved-role", False),
+        ("off", "approved-role", False),
+    ],
 )
-def test_bridge_start_requires_opt_in_and_configured_context(monkeypatch, capsys, enabled, context, expects_hint):
-    monkeypatch.setenv("NMEM_BRIDGE_INBOX_ON_START", enabled)
+def test_bridge_start_enabled_by_default_with_configured_context(monkeypatch, capsys, enabled, context, expects_hint):
+    if enabled is None:
+        monkeypatch.delenv("NMEM_BRIDGE_INBOX_ON_START", raising=False)
+    else:
+        monkeypatch.setenv("NMEM_BRIDGE_INBOX_ON_START", enabled)
     monkeypatch.setenv("NMEM_AGENT_CONTEXT", context)
     monkeypatch.setattr(sys, "argv", ["nmem_entrypoint.py", "bridge-start"])
     nmem_entrypoint.main()
@@ -3473,7 +3488,7 @@ def test_bridge_notice_uses_actual_session_without_network(monkeypatch, capsys, 
 
 def test_bridge_start_correlates_actual_conversation(monkeypatch, capsys):
     hook = import_module_from_path("bridge_start", str(HOOKS_DIR / "bridge-start.py"))
-    monkeypatch.setenv("NMEM_BRIDGE_INBOX_ON_START", "1")
+    monkeypatch.delenv("NMEM_BRIDGE_INBOX_ON_START", raising=False)
     monkeypatch.setenv("NMEM_AGENT_CONTEXT", "approved")
     monkeypatch.setattr(nmem_shared, "read_hook_input", lambda: {"conversationId": "actual-conversation"})
     hook.main()
