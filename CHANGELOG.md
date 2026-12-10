@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.1.11 - 2026-12-10
+
+- Enable the Bridge `SessionStart` inbox check by default whenever `NMEM_AGENT_CONTEXT` is configured (set `NMEM_BRIDGE_INBOX_ON_START=0` to opt out; stays quiet when `NMEM_AGENT_CONTEXT` is unset).
+- Preserve capture ownership and persistent host messages in lifecycle hooks (#37).
+
 ## 0.1.10 - 2026-12-01
 
 - Capture full messages when Antigravity clips its transcript but still has the original text. Offline retries preserve newer conversation history.
