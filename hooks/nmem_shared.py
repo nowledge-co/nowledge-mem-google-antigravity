@@ -41,6 +41,95 @@ def emit(payload: dict) -> None:
     sys.stdout.flush()
 
 
+def system_message_step(text: str) -> dict:
+    """One host envelope for startup context, diagnostics and Bridge hints."""
+    return {"systemMessage": {"systemMessage": text}}
+
+
+def _update_space_diagnostic(hook_input: dict, owner: str, fingerprint: str | None) -> bool:
+    conversation_id = hook_input.get("conversationId")
+    if not isinstance(conversation_id, str) or not conversation_id.strip():
+        return fingerprint is not None
+    path = None
+    try:
+        session_dir = resolve_session_dir(
+            hook_input.get("artifactDirectoryPath"), hook_input.get("transcriptPath"), conversation_id
+        )
+        directory = session_dir / ".nmem" if session_dir else get_plugin_storage_dir() / "cache"
+        path = directory / "space_diagnostics.json"
+        key = hashlib.sha256(conversation_id.encode("utf-8")).hexdigest()
+        directory.mkdir(parents=True, exist_ok=True)
+        # The lock covers only bounded local metadata, never CLI/network work.
+        with FileLock(path.with_suffix(".lock"), blocking=False):
+            invalidation = path.with_suffix(".invalidate")
+            claimed = path.with_suffix(".invalidated")
+            if invalidation.exists():
+                # Claim before reset so recovery arriving during reset leaves
+                # a new pending marker. The claim survives a failed reset.
+                try:
+                    os.replace(invalidation, claimed)
+                except FileNotFoundError:
+                    pass
+            if claimed.exists():
+                _write_json_atomic(path, {})
+                claimed.unlink(missing_ok=True)
+            data = {}
+            try:
+                if path.stat().st_size <= 64 * 1024:
+                    loaded = json.loads(path.read_text(encoding="utf-8"))
+                    if isinstance(loaded, dict):
+                        for conversation, active in loaded.items():
+                            if not re.fullmatch(r"[0-9a-f]{64}", conversation) or not isinstance(active, dict):
+                                continue
+                            fingerprints = {
+                                kind: digest
+                                for kind, digest in active.items()
+                                if kind in ("workspace", "mcp")
+                                and isinstance(digest, str)
+                                and re.fullmatch(r"[0-9a-f]{64}", digest)
+                            }
+                            if fingerprints:
+                                data[conversation] = fingerprints
+            except (OSError, ValueError):
+                pass
+            entry = {k: v for k, v in data.get(key, {}).items() if k in ("workspace", "mcp") and isinstance(v, str)}
+            if fingerprint is None:
+                if owner not in entry:
+                    return False
+                del entry[owner]
+                report = False
+            else:
+                if entry.get(owner) == fingerprint:
+                    return False
+                report = fingerprint not in entry.values()
+                entry[owner] = fingerprint
+            data.pop(key, None)
+            if entry:
+                data[key] = entry
+            _write_json_atomic(path, dict(list(data.items())[-128:]))
+            return report
+    except (OSError, ValueError, TypeError, RuntimeError, TimeoutError):
+        if fingerprint is None and path is not None:
+            try:
+                # Recovery cannot wait for another hook's lock. Expire derived
+                # suppression decisions rather than lose this episode boundary.
+                path.with_suffix(".invalidate").touch(exist_ok=True)
+            except OSError:
+                pass
+        # Notification storage never hides an error or grants write admission.
+        return fingerprint is not None
+
+
+def space_diagnostic_steps(hook_input: dict, error: Exception, *, owner: str = "workspace") -> list[dict]:
+    text = format_space_resolution_error(error)
+    fingerprint = hashlib.sha256(text.encode("utf-8")).hexdigest()
+    return [system_message_step(text)] if _update_space_diagnostic(hook_input, owner, fingerprint) else []
+
+
+def clear_space_diagnostic(hook_input: dict, *, owner: str = "workspace") -> None:
+    _update_space_diagnostic(hook_input, owner, None)
+
+
 class SpaceResolutionError(ValueError):
     """Raised when an explicit workspace Space configuration is unsafe to use."""
 
@@ -195,6 +284,7 @@ def _get_windows_machine_guid() -> str:
             stderr=subprocess.DEVNULL,
             text=True,
             timeout=2.0,
+            **_windows_no_window_kwargs(),
         )
         if out.strip():
             return out.strip()
@@ -236,6 +326,10 @@ def _get_linux_machine_id() -> str:
             except Exception:
                 pass
     return ""
+
+
+def is_subagent_conversation(hook_input: dict) -> bool:
+    return bool(hook_input.get("parentConversationId")) or hook_input.get("isSubagent") is True
 
 
 def _windows_no_window_kwargs() -> dict[str, int]:
@@ -592,12 +686,12 @@ def _matching_space_ids(space: str, spaces: list[dict]) -> set[str]:
     return matches
 
 
-def _validate_explicit_workspace_space(space: str, target_dir: Path) -> None:
+def _validate_explicit_workspace_space(space: str, target_dir: Path) -> bool:
     existing_spaces = get_existing_spaces()
     if existing_spaces is None:
         # Preserve the explicit destination while offline so session-end can
         # queue it and retry when the backend is reachable.
-        return
+        return False
 
     expected = space.lower()
     for space_obj in existing_spaces:
@@ -608,28 +702,42 @@ def _validate_explicit_workspace_space(space: str, target_dir: Path) -> None:
         if isinstance(aliases, list):
             identifiers.extend(aliases)
         if any(isinstance(value, str) and value.strip().lower() == expected for value in identifiers):
-            return
+            return True
     raise SpaceResolutionError(f"Space '{space}' from {target_dir} is not available on the connected server")
 
 
-def validate_workspace_space_configuration(cwd: str | Path | None) -> None:
-    """Validate a workspace declaration without triggering dynamic inference."""
+def validate_workspace_space_configuration(cwd: str | Path | None) -> bool:
+    """True means conclusive validation; False preserves an offline/unknown declaration."""
+    if cwd is None:
+        return False
     env_space = os.environ.get("NMEM_SPACE", "").strip() or os.environ.get("NMEM_SPACE_ID", "").strip()
     if env_space:
-        return
-    if cwd is None:
-        return
+        return False
     target_dir = Path(cwd).resolve()
     workspace_space = _read_explicit_workspace_space(target_dir)
     if workspace_space:
-        _validate_explicit_workspace_space(workspace_space, target_dir)
+        return _validate_explicit_workspace_space(workspace_space, target_dir)
+    return True
 
 
-def resolve_space(cwd: str | Path | None = None, *, validate_explicit: bool = False) -> str:
-    return _resolve_space_selection(cwd, validate_explicit=validate_explicit) or "default"
+def resolve_space(
+    cwd: str | Path | None = None,
+    *,
+    validate_explicit: bool = False,
+    validation_out: list[bool] | None = None,
+) -> str:
+    return (
+        _resolve_space_selection(cwd, validate_explicit=validate_explicit, validation_out=validation_out) or "default"
+    )
 
 
-def _resolve_space_selection(cwd: str | Path | None, *, validate_explicit: bool = False, mcp_spaces=None) -> str | None:
+def _resolve_space_selection(
+    cwd: str | Path | None,
+    *,
+    validate_explicit: bool = False,
+    mcp_spaces=None,
+    validation_out: list[bool] | None = None,
+) -> str | None:
     """Resolve active space following priority:
     1. Explicit environment variables (NMEM_SPACE or NMEM_SPACE_ID)
     2. Local workspace configuration (<workspace_root>/.config.json)
@@ -640,6 +748,8 @@ def _resolve_space_selection(cwd: str | Path | None, *, validate_explicit: bool 
     7. Dynamically detected space from workspace directory IF it exists on backend
     8. Fallback to 'default' space
     """
+    if validation_out is not None:
+        validation_out[:] = [False]
     cwd = _effective_cwd(cwd)
 
     # 1. Check explicit environment override
@@ -654,8 +764,14 @@ def _resolve_space_selection(cwd: str | Path | None, *, validate_explicit: bool 
     workspace_space = _read_explicit_workspace_space(target_dir)
     if workspace_space:
         if validate_explicit:
-            _validate_explicit_workspace_space(workspace_space, target_dir)
+            confirmed = _validate_explicit_workspace_space(workspace_space, target_dir)
+            if validation_out is not None:
+                validation_out[:] = [confirmed]
         return workspace_space
+    if validation_out is not None and cwd is not None:
+        # Only an identified workspace can prove its declaration was removed.
+        # Process-cwd fallback remains selection evidence, not recovery evidence.
+        validation_out[:] = [True]
 
     # 4. Check plugin root .config.json if distinct from workspace root
     if plugin_root != target_dir:
@@ -1415,48 +1531,59 @@ def _is_pid_alive(pid: int) -> bool:
 
 
 class FileLock:
-    """A simple platform-independent directory/file locking mechanism using exclusive creation and PID ownership checking."""
+    """Kernel-owned descriptor lock; the stable rendezvous file is never unlinked."""
 
-    def __init__(self, lock_path: Path):
+    def __init__(self, lock_path: Path, *, blocking: bool = True):
         self.lock_path = lock_path
+        self.blocking = blocking
         self.acquired = False
+        self._fd: int | None = None
+
+    @staticmethod
+    def _set_lock(fd: int, *, unlock: bool = False) -> None:
+        if os.name == "nt":
+            import msvcrt
+
+            os.lseek(fd, 0, os.SEEK_SET)
+            msvcrt.locking(fd, msvcrt.LK_UNLCK if unlock else msvcrt.LK_NBLCK, 1)
+        else:
+            import fcntl
+
+            fcntl.flock(fd, fcntl.LOCK_UN if unlock else fcntl.LOCK_EX | fcntl.LOCK_NB)
 
     def __enter__(self):
-        retries = 25
-        while retries > 0:
-            try:
-                fd = os.open(str(self.lock_path), os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+        import errno
+
+        if self._fd is not None:
+            raise RuntimeError("Lock instance is already acquired")
+        fd = os.open(str(self.lock_path), os.O_CREAT | os.O_RDWR, 0o600)
+        try:
+            for _ in range(25):
                 try:
-                    os.write(fd, str(os.getpid()).encode("utf-8"))
-                finally:
-                    os.close(fd)
-                self.acquired = True
-                return self
-            except FileExistsError:
-                try:
-                    if self.lock_path.exists():
-                        content = self.lock_path.read_text(encoding="utf-8").strip()
-                        owner_pid = int(content) if content.isdigit() else 0
-                        if owner_pid > 0 and not _is_pid_alive(owner_pid):
-                            # Stale orphan lock from a dead process -> safe to unlink
-                            self.lock_path.unlink(missing_ok=True)
-                            continue
-                        elif owner_pid == 0 and (time.time() - self.lock_path.stat().st_mtime) > 10.0:
-                            # Corrupted or unreadable lock file older than 10s -> safe to unlink
-                            self.lock_path.unlink(missing_ok=True)
-                            continue
-                except Exception:
-                    pass
-                time.sleep(0.1)
-                retries -= 1
-        raise TimeoutError(f"Could not acquire lock on {self.lock_path} within timeout.")
+                    self._set_lock(fd)
+                except OSError as error:
+                    if error.errno not in (errno.EACCES, errno.EAGAIN, errno.EDEADLK):
+                        raise
+                    if not self.blocking:
+                        raise TimeoutError(f"Lock is already held: {self.lock_path}") from error
+                    time.sleep(0.1)
+                else:
+                    self._fd = fd
+                    self.acquired = True
+                    return self
+            raise TimeoutError(f"Could not acquire lock on {self.lock_path} within timeout.")
+        except BaseException:
+            os.close(fd)
+            raise
 
     def __exit__(self, exc_type, exc_val, exc_tb):
-        if self.acquired:
+        fd, self._fd = self._fd, None
+        self.acquired = False
+        if fd is not None:
             try:
-                self.lock_path.unlink(missing_ok=True)
-            except Exception:
-                pass
+                self._set_lock(fd, unlock=True)
+            finally:
+                os.close(fd)
 
 
 def _load_capture_queue(path: Path) -> dict:
@@ -2822,7 +2949,17 @@ def sync_learnings_if_any(
         return
 
     if not space:
-        space = resolve_space(workspace_root, validate_explicit=True)
+        validation: list[bool] = []
+        space = resolve_space(workspace_root, validate_explicit=True, validation_out=validation)
+        # Offline resolution or process-cwd fallback cannot establish recovery.
+        if workspace_root is not None and validation == [True]:
+            clear_space_diagnostic(
+                {
+                    "conversationId": conversation_id,
+                    "transcriptPath": transcript_path,
+                    "artifactDirectoryPath": artifact_directory_path,
+                }
+            )
 
     # Parse learning_proposal.md
     try:

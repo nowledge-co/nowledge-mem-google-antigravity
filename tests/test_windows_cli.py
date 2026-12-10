@@ -108,3 +108,180 @@ with store.with_suffix('.calls').open('a') as file:
         "messages": messages,
     }
     assert store.with_suffix(".calls").read_text().splitlines() == ["create", "show", "show"]
+
+
+@pytest.mark.skipif(os.name != "nt", reason="requires Windows CreateProcess")
+def test_session_start_retry_runs_hidden_with_real_windows_process(tmp_path, monkeypatch):
+    import importlib.util
+    import subprocess
+
+    root = Path(__file__).resolve().parents[1]
+    spec = importlib.util.spec_from_file_location("windows_session_start", root / "hooks" / "session-start.py")
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("USERPROFILE", str(tmp_path))
+    monkeypatch.setenv("NMEM_IGNORE_HOST_CONFIG", "1")
+    monkeypatch.setattr(nmem_shared, "read_hook_input", lambda: {"conversationId": "fixture"})
+    monkeypatch.setattr(nmem_shared, "activate_hook_workspace", lambda payload: None)
+    monkeypatch.setattr(nmem_shared, "sync_host_skills_async", lambda: None)
+    monkeypatch.setattr(nmem_shared, "sync_mcp_config_file", lambda **kwargs: None)
+    monkeypatch.setattr(module, "read_startup_context", lambda workspace: None)
+    replies = []
+    monkeypatch.setattr(nmem_shared, "emit", replies.append)
+    monkeypatch.setattr(sys, "argv", [str(root / "hooks" / "session-start.py")])
+    native_popen = subprocess.Popen
+    children = []
+
+    def spawn(*args, **kwargs):
+        assert kwargs["creationflags"] & subprocess.CREATE_NO_WINDOW
+        child = native_popen(*args, **kwargs)
+        children.append(child)
+        return child
+
+    monkeypatch.setattr(subprocess, "Popen", spawn)
+    try:
+        module.main()
+        assert len(children) == 1
+        assert children[0].wait(timeout=15) == 0
+        assert replies == [{}]
+    finally:
+        for child in children:
+            if child.poll() is None:
+                child.kill()
+                child.wait(timeout=5)
+
+
+@pytest.mark.skipif(os.name != "nt", reason="requires native Windows PowerShell")
+def test_machine_guid_fallback_runs_real_powershell_hidden():
+    import subprocess
+
+    native_check_output = subprocess.check_output
+    native_popen = subprocess.Popen
+    failures = []
+    launches = []
+
+    def launch_native(*args, **kwargs):
+        process = native_popen(*args, **kwargs)
+        launches.append((process.pid > 0, kwargs.get("creationflags", 0)))
+        return process
+
+    def observe_fallback(*args, **kwargs):
+        try:
+            result = native_check_output(*args, **kwargs)
+        except Exception as error:
+            # Exception prose/output may contain host data; retain only type/status.
+            failures.append((type(error).__name__, getattr(error, "returncode", None)))
+            raise
+        if not result.strip():
+            failures.append(("empty_output", None))
+        return result
+
+    with (
+        patch.dict(sys.modules, {"winreg": None}),
+        patch("subprocess.check_output", side_effect=observe_fallback) as call,
+        patch("subprocess.Popen", side_effect=launch_native),
+    ):
+        # A bounded native timeout is permitted by the caller's identity fallback.
+        # Command failures and empty successful output still fail this native guard.
+        assert nmem_shared._get_windows_machine_guid() or failures == [("TimeoutExpired", None)], failures
+    assert len(launches) == 1 and launches[0][0]
+    assert launches[0][1] & subprocess.CREATE_NO_WINDOW
+    call.assert_called_once()
+    assert call.call_args.kwargs["creationflags"] & subprocess.CREATE_NO_WINDOW
+
+
+def test_hook_diagnostic_episode_survives_separate_processes(tmp_path):
+    import subprocess
+
+    root = Path(__file__).resolve().parents[1]
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    declaration = workspace / ".nmemspace"
+    declaration.write_text("", encoding="utf-8")
+    artifact = tmp_path / "session"
+    artifact.mkdir()
+    payload = {"conversationId": "fixture", "workspacePaths": [str(workspace)], "artifactDirectoryPath": str(artifact)}
+    environment = {
+        **os.environ,
+        "HOME": str(tmp_path),
+        "USERPROFILE": str(tmp_path),
+        "NMEM_IGNORE_HOST_CONFIG": "1",
+        "NMEM_API_URL": "http://127.0.0.1:9",
+        "NMEM_API_KEY": "",
+        "NMEM_SPACE": "",
+        "NMEM_SPACE_ID": "",
+    }
+
+    def invoke():
+        result = subprocess.run(
+            [sys.executable, str(root / "hooks" / "nmem_entrypoint.py"), "post-invocation"],
+            input=json.dumps(payload),
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            cwd=root,
+            env=environment,
+            timeout=15,
+            **nmem_shared._windows_no_window_kwargs(),
+        )
+        assert result.returncode == 0, result.stderr
+        return json.loads(result.stdout)
+
+    first = invoke()
+    assert "configuration error" in first["injectSteps"][0]["systemMessage"]["systemMessage"]
+    assert invoke() == {}
+    lock = artifact / ".nmem" / "space_diagnostics.lock"
+    with nmem_shared.FileLock(lock):
+        declaration.unlink()
+        assert invoke() == {}
+    declaration.write_text("", encoding="utf-8")
+    assert invoke() == first
+
+
+def test_native_file_lock_excludes_other_process_and_recovers_after_owner_death(tmp_path):
+    import queue
+    import subprocess
+    import threading
+
+    lock_path = tmp_path / "fixture.lock"
+    lock_path.write_text("999999", encoding="utf-8")
+    script = """
+import sys
+from pathlib import Path
+sys.path.insert(0, sys.argv[1])
+from nmem_shared import FileLock
+with FileLock(Path(sys.argv[2])):
+    print("locked", flush=True)
+    sys.stdin.buffer.read(1)
+"""
+    child = subprocess.Popen(
+        [sys.executable, "-c", script, str(Path(__file__).resolve().parents[1] / "hooks"), str(lock_path)],
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        env={**os.environ, "HOME": str(tmp_path), "USERPROFILE": str(tmp_path)},
+        **nmem_shared._windows_no_window_kwargs(),
+    )
+    ready = queue.Queue()
+    reader = threading.Thread(target=lambda: ready.put(child.stdout.readline()), daemon=True)
+    reader.start()
+    try:
+        assert ready.get(timeout=15) == "locked\n"
+        with pytest.raises(TimeoutError), nmem_shared.FileLock(lock_path, blocking=False):
+            pytest.fail("a second process entered")
+        identity = lock_path.stat().st_ino
+        child.kill()
+        child.wait(timeout=5)
+        with nmem_shared.FileLock(lock_path, blocking=False) as recovered:
+            assert recovered.acquired
+            assert lock_path.stat().st_ino == identity
+    finally:
+        if child.poll() is None:
+            child.kill()
+        child.wait(timeout=5)
+        reader.join(timeout=5)
+        child.stdin.close()
+        child.stdout.close()
+        child.stderr.close()
