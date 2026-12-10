@@ -3509,6 +3509,11 @@ def _clear_bridge_env(monkeypatch):
         "NMEM_BRIDGE_SESSION_MAILBOX",
         "NMEM_BRIDGE_INBOX_ON_START",
         "NMEM_CLI_PATH",
+        "NMEM_API_URL",
+        "NMEM_API_KEY",
+        "NMEM_CONFIG_PATH",
+        "NMEM_CLI_CONFIG_DIR",
+        "NMEM_IGNORE_HOST_CONFIG",
     ):
         monkeypatch.delenv(key, raising=False)
 
@@ -3772,6 +3777,12 @@ def test_run_nmem_command_honors_cli_path_deletes_none_env_and_preserves_config_
     monkeypatch.setenv("NMEM_SPACE", "   ")
     monkeypatch.setenv("NMEM_API_KEY", "")
     assert nmem_shared._nmem_command() == str(fake_cli.resolve())
+
+    # An explicit missing NMEM_CLI_PATH must fail closed instead of falling back to PATH.
+    monkeypatch.setenv("NMEM_CLI_PATH", str(tmp_path / "missing-nmem"))
+    with patch("shutil.which", return_value="/usr/bin/nmem"):
+        assert nmem_shared._nmem_command() is None
+    monkeypatch.setenv("NMEM_CLI_PATH", str(fake_cli))
 
     captured_env = {}
 
