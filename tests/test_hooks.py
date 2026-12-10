@@ -3489,6 +3489,7 @@ def test_bridge_notice_uses_actual_session_without_network(monkeypatch, capsys, 
 def test_bridge_start_correlates_actual_conversation(monkeypatch, capsys):
     hook = import_module_from_path("bridge_start", str(HOOKS_DIR / "bridge-start.py"))
     monkeypatch.delenv("NMEM_BRIDGE_INBOX_ON_START", raising=False)
+    monkeypatch.setenv("NMEM_BRIDGE_SESSION_MAILBOX", "0")
     monkeypatch.setenv("NMEM_AGENT_CONTEXT", "approved")
     monkeypatch.setattr(nmem_shared, "read_hook_input", lambda: {"conversationId": "actual-conversation"})
     hook.main()
@@ -3496,6 +3497,336 @@ def test_bridge_start_correlates_actual_conversation(monkeypatch, capsys):
     assert '"session_id": "actual-conversation"' in hint
     assert "notices subscribe" in hint
     assert "not native sessions" in hint
+
+
+def _clear_bridge_env(monkeypatch):
+    for key in (
+        "NMEM_AGENT_CONTEXT",
+        "NMEM_AGENT_ID",
+        "NMEM_HOST_AGENT_ID",
+        "NMEM_SPACE",
+        "NMEM_SPACE_ID",
+        "NMEM_BRIDGE_SESSION_MAILBOX",
+        "NMEM_BRIDGE_INBOX_ON_START",
+        "NMEM_CLI_PATH",
+    ):
+        monkeypatch.delenv(key, raising=False)
+
+
+def _sample_antigravity_prepare_reply(conversation_id="conv-auto-1", contact="nowledgemem://mailbox/019b2334-5678-7123-8123-123456789abc"):
+    selection = {
+        "scope": {
+            "store_id": "store",
+            "store_incarnation": "incarnation",
+            "workspace_id": None,
+            "space_id": "team-space",
+        },
+        "address": {
+            "agent_id": "default-agent",
+            "identity_birth": "birth",
+            "custodian_id": "member",
+            "attachment_id": "attachment",
+            "attachment_generation": 1,
+        },
+    }
+    address = {
+        "schema_version": 2,
+        "scope": selection["scope"],
+        "agent": selection["address"],
+        "session_id": "allocated",
+        "registration_id": "registration",
+        "mailbox_id": "019b2334-5678-7123-8123-123456789abc",
+        "binding_generation": 1,
+    }
+    return {
+        "schema_version": 1,
+        "state": "prepared",
+        "backend": "cloud",
+        "host": "antigravity",
+        "native_session_id": conversation_id,
+        "context": "auto-context",
+        "selection": selection,
+        "resumed": False,
+        "delivery_ready": True,
+        "contact": contact,
+        "receiving_capability": {"protocol_version": 2, "receive_mode": "auto", "recovery_owner": "server"},
+        "registration": {
+            "address": address,
+            "state": "active",
+            "closed_at": None,
+            "registered_at": 1,
+            "observed_at": 2,
+            "lease_expires_at": 3,
+        },
+        "proof": "private-secret",
+    }
+
+
+def test_bridge_start_auto_prepares_cloud_session_without_identity_and_publishes_contact(monkeypatch, capsys):
+    hook = import_module_from_path("bridge_start", str(HOOKS_DIR / "bridge-start.py"))
+    _clear_bridge_env(monkeypatch)
+    monkeypatch.setattr(nmem_shared, "read_hook_input", lambda: {"conversationId": "conv-auto-1"})
+    monkeypatch.setattr(nmem_shared, "_nmem_command", lambda: "/usr/bin/nmem")
+    calls = []
+
+    def fake_run(args, **kwargs):
+        calls.append(args)
+        return subprocess.CompletedProcess(
+            ["nmem", *args], 0, json.dumps(_sample_antigravity_prepare_reply("conv-auto-1")), ""
+        )
+
+    monkeypatch.setattr(nmem_shared, "run_nmem_command", fake_run)
+    hook.main()
+    output = json.loads(capsys.readouterr().out)
+    assert calls == [
+        ["--json", "bridge", "session", "--host=antigravity", "--session-id=conv-auto-1", "prepare", "--cloud-only"]
+    ]
+    msg = output["injectSteps"][0]["systemMessage"]["systemMessage"]
+    assert "## Nowledge Bridge automatic session" in msg
+    observation = json.loads(msg.split("\n\n")[1])
+    assert observation["delivery_ready"] is True
+    assert observation["contact"] == "nowledgemem://mailbox/019b2334-5678-7123-8123-123456789abc"
+    assert observation["host"] == "antigravity"
+    assert observation["native_session_id"] == "conv-auto-1"
+    assert "private-secret" not in msg
+
+
+def test_bridge_start_reports_explicit_prepare_timeout_phase_reason_and_prepare_args(monkeypatch, capsys):
+    hook = import_module_from_path("bridge_start", str(HOOKS_DIR / "bridge-start.py"))
+    _clear_bridge_env(monkeypatch)
+    monkeypatch.setattr(nmem_shared, "read_hook_input", lambda: {"conversationId": "conv-timeout-1"})
+    monkeypatch.setattr(nmem_shared, "_nmem_command", lambda: "/usr/bin/nmem")
+
+    def fake_run(args, **kwargs):
+        raise subprocess.TimeoutExpired(["nmem", *args], kwargs.get("timeout", 3.0))
+
+    monkeypatch.setattr(nmem_shared, "run_nmem_command", fake_run)
+    hook.main()
+    output = json.loads(capsys.readouterr().out)
+    msg = output["injectSteps"][0]["systemMessage"]["systemMessage"]
+    observation = json.loads(msg.split("\n\n")[1])
+    assert observation["delivery_ready"] is None
+    assert observation["phase"] == "prepare"
+    assert observation["reason"] == "prepare_timeout"
+    assert observation["prepare_args"] == [
+        "--json",
+        "bridge",
+        "session",
+        "--host=antigravity",
+        "--session-id=conv-timeout-1",
+        "prepare",
+    ]
+    assert "timed out" in msg
+    assert "NMEM_CLI_PATH" in msg
+    assert "<conversationId>" not in msg
+
+
+def test_bridge_start_legacy_cli_json_bad_arguments_falls_back_and_reports_status_timeout(monkeypatch, capsys):
+    hook = import_module_from_path("bridge_start", str(HOOKS_DIR / "bridge-start.py"))
+    _clear_bridge_env(monkeypatch)
+    monkeypatch.setattr(nmem_shared, "read_hook_input", lambda: {"conversationId": "conv-legacy-1"})
+    monkeypatch.setattr(nmem_shared, "_nmem_command", lambda: "/usr/bin/nmem")
+    calls = []
+
+    def fake_run(args, **kwargs):
+        calls.append(args)
+        if "--cloud-only" in args:
+            # Match real Rust nmem --json clap parse error (exit 2, JSON stdout, empty stderr).
+            return subprocess.CompletedProcess(
+                ["nmem", *args],
+                2,
+                json.dumps({
+                    "error": "bad_arguments",
+                    "invalid_arg": "--cloud-only",
+                    "message": "error: unexpected argument '--cloud-only' found",
+                }),
+                "",
+            )
+        if args == ["--json", "status"]:
+            raise subprocess.TimeoutExpired(["nmem", *args], kwargs.get("timeout", 3.0))
+        raise AssertionError(f"unexpected call: {args}")
+
+    monkeypatch.setattr(nmem_shared, "run_nmem_command", fake_run)
+    hook.main()
+    output = json.loads(capsys.readouterr().out)
+    assert calls[1] == ["--json", "status"]
+    msg = output["injectSteps"][0]["systemMessage"]["systemMessage"]
+    observation = json.loads(msg.split("\n\n")[1])
+    assert observation["delivery_ready"] is None
+    assert observation["phase"] == "status"
+    assert observation["reason"] == "status_timeout"
+    assert observation["prepare_args"] == [
+        "--json",
+        "bridge",
+        "session",
+        "--host=antigravity",
+        "--session-id=conv-legacy-1",
+        "prepare",
+    ]
+
+
+def test_bridge_start_non_cloud_only_exit_2_does_not_fall_back_to_status(monkeypatch, capsys):
+    hook = import_module_from_path("bridge_start", str(HOOKS_DIR / "bridge-start.py"))
+    _clear_bridge_env(monkeypatch)
+    monkeypatch.setattr(nmem_shared, "read_hook_input", lambda: {"conversationId": "conv-badarg-1"})
+    monkeypatch.setattr(nmem_shared, "_nmem_command", lambda: "/usr/bin/nmem")
+    calls = []
+
+    def fake_run(args, **kwargs):
+        calls.append(args)
+        return subprocess.CompletedProcess(
+            ["nmem", *args],
+            2,
+            json.dumps({"error": "bad_arguments", "invalid_arg": "--host", "message": "invalid host"}),
+            "",
+        )
+
+    monkeypatch.setattr(nmem_shared, "run_nmem_command", fake_run)
+    hook.main()
+    output = json.loads(capsys.readouterr().out)
+    assert len(calls) == 1
+    msg = output["injectSteps"][0]["systemMessage"]["systemMessage"]
+    observation = json.loads(msg.split("\n\n")[1])
+    assert observation["reason"] == "cli_command_failed"
+
+
+def test_bridge_start_rejects_invalid_and_unready_contacts(monkeypatch, capsys):
+    hook = import_module_from_path("bridge_start", str(HOOKS_DIR / "bridge-start.py"))
+    _clear_bridge_env(monkeypatch)
+    monkeypatch.setattr(nmem_shared, "read_hook_input", lambda: {"conversationId": "conv-contact-1"})
+    monkeypatch.setattr(nmem_shared, "_nmem_command", lambda: "/usr/bin/nmem")
+
+    for bad in (
+        "https://evil.invalid/mailbox",
+        "nowledgemem://mailbox/wrong-id",
+        "bsc1:" + ("a" * 4097),
+        "bsc1:bad space",
+        123,
+    ):
+        reply = _sample_antigravity_prepare_reply("conv-contact-1", contact=bad)
+        monkeypatch.setattr(
+            nmem_shared,
+            "run_nmem_command",
+            lambda args, _r=reply, **kw: subprocess.CompletedProcess(["nmem", *args], 0, json.dumps(_r), ""),
+        )
+        hook.main()
+        msg = json.loads(capsys.readouterr().out)["injectSteps"][0]["systemMessage"]["systemMessage"]
+        observation = json.loads(msg.split("\n\n")[1])
+        assert observation["delivery_ready"] is True
+        assert "contact" not in observation
+
+    unready = _sample_antigravity_prepare_reply("conv-contact-1")
+    unready["delivery_ready"] = False
+    monkeypatch.setattr(
+        nmem_shared,
+        "run_nmem_command",
+        lambda args, **kw: subprocess.CompletedProcess(["nmem", *args], 0, json.dumps(unready), ""),
+    )
+    hook.main()
+    msg = json.loads(capsys.readouterr().out)["injectSteps"][0]["systemMessage"]["systemMessage"]
+    observation = json.loads(msg.split("\n\n")[1])
+    assert observation["delivery_ready"] is False
+    assert "contact" not in observation
+
+
+def test_bridge_start_context_timeout_and_named_env_cleanup_preserve_api_key(monkeypatch, capsys, tmp_path):
+    hook = import_module_from_path("bridge_start", str(HOOKS_DIR / "bridge-start.py"))
+    _clear_bridge_env(monkeypatch)
+    monkeypatch.setenv("NMEM_BRIDGE_INBOX_ON_START", "0")
+    monkeypatch.setenv("NMEM_AGENT_CONTEXT", "approved-role")
+    monkeypatch.setattr(nmem_shared, "read_hook_input", lambda: {"conversationId": "conv-ctx-1"})
+    monkeypatch.setattr(nmem_shared, "_nmem_command", lambda: "/usr/bin/nmem")
+
+    def timeout_ctx(args, **kwargs):
+        raise subprocess.TimeoutExpired(["nmem", *args], kwargs.get("timeout", 3.0))
+
+    monkeypatch.setattr(nmem_shared, "run_nmem_command", timeout_ctx)
+    hook.main()
+    msg = json.loads(capsys.readouterr().out)["injectSteps"][0]["systemMessage"]["systemMessage"]
+    observation = json.loads(msg.split("\n\n")[1])
+    assert observation["phase"] == "context"
+    assert observation["reason"] == "context_timeout"
+    assert observation["prepare_args"] == [
+        "--json",
+        "--agent-context=approved-role",
+        "bridge",
+        "session",
+        "--host=antigravity",
+        "--session-id=conv-ctx-1",
+        "prepare",
+    ]
+
+
+def test_run_nmem_command_honors_cli_path_deletes_none_env_and_preserves_config_key(monkeypatch, tmp_path):
+    _clear_bridge_env(monkeypatch)
+    cfg_dir = tmp_path / ".nowledge-mem"
+    cfg_dir.mkdir(parents=True, exist_ok=True)
+    (cfg_dir / "config.json").write_text(
+        json.dumps({"apiUrl": "https://cloud.example.test/remote-api", "apiKey": "cfg-secret-key"}),
+        encoding="utf-8",
+    )
+    fake_cli = tmp_path / "nmem"
+    fake_cli.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+    fake_cli.chmod(0o755)
+    monkeypatch.setenv("NMEM_CLI_PATH", str(fake_cli))
+    monkeypatch.setenv("NMEM_SPACE", "   ")
+    monkeypatch.setenv("NMEM_API_KEY", "")
+    assert nmem_shared._nmem_command() == str(fake_cli.resolve())
+
+    captured_env = {}
+
+    def fake_subproc(cmd, **kwargs):
+        captured_env.update(kwargs["env"])
+        return subprocess.CompletedProcess(cmd, 0, "{}", "")
+
+    monkeypatch.setattr(nmem_shared.subprocess, "run", fake_subproc)
+    nmem_shared.run_nmem_command(["--json", "status"], env={"NMEM_SPACE": None})
+    assert "NMEM_SPACE" not in captured_env
+    assert captured_env["NMEM_API_KEY"] == "cfg-secret-key"
+
+
+def test_bridge_start_skips_local_backend_and_subagents_and_opt_out_and_fits_hook_timeout(monkeypatch, capsys):
+    hook = import_module_from_path("bridge_start", str(HOOKS_DIR / "bridge-start.py"))
+    hooks_cfg = json.loads((PLUGIN_ROOT / "hooks.json").read_text(encoding="utf-8"))
+    bridge_start_timeout = hooks_cfg["nowledge-mem-bridge"]["SessionStart"][0]["timeout"]
+    assert bridge_start_timeout > hook.MAILBOX_TIMEOUT_SECONDS
+
+    _clear_bridge_env(monkeypatch)
+    monkeypatch.setattr(nmem_shared, "_nmem_command", lambda: "/usr/bin/nmem")
+
+    # Local backend skip emits no automatic Cloud session block.
+    monkeypatch.setattr(nmem_shared, "read_hook_input", lambda: {"conversationId": "conv-local-1"})
+    monkeypatch.setattr(
+        nmem_shared,
+        "run_nmem_command",
+        lambda args, **kw: subprocess.CompletedProcess(
+            ["nmem", *args],
+            0,
+            json.dumps({"schema_version": 1, "backend": "local", "state": "skipped_local_backend", "delivery_ready": None}),
+            "",
+        ),
+    )
+    hook.main()
+    assert json.loads(capsys.readouterr().out) == {}
+
+    # Subagent (both isSubagent and parentConversationId) skips automatic prepare entirely.
+    called = []
+    monkeypatch.setattr(nmem_shared, "run_nmem_command", lambda args, **kw: called.append(args))
+    for sub_payload in (
+        {"conversationId": "conv-sub-1", "isSubagent": True},
+        {"conversationId": "conv-sub-2", "parentConversationId": "parent-1"},
+    ):
+        monkeypatch.setattr(nmem_shared, "read_hook_input", lambda _p=sub_payload: _p)
+        hook.main()
+        assert json.loads(capsys.readouterr().out) == {}
+    assert called == []
+
+    # Opt-out via NMEM_BRIDGE_SESSION_MAILBOX=0 skips automatic prepare entirely.
+    monkeypatch.setenv("NMEM_BRIDGE_SESSION_MAILBOX", "0")
+    monkeypatch.setattr(nmem_shared, "read_hook_input", lambda: {"conversationId": "conv-optout-1"})
+    hook.main()
+    assert json.loads(capsys.readouterr().out) == {}
+    assert called == []
 
 
 def test_long_thread_incremental_append_uses_verified_checkpoint_and_idempotency_key():

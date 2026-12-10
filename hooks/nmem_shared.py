@@ -1329,6 +1329,14 @@ def http_request(
 
 
 def _nmem_command() -> str | None:
+    override = os.environ.get("NMEM_CLI_PATH", "").strip()
+    if override:
+        try:
+            resolved = Path(override).expanduser().resolve()
+            if resolved.is_file() and os.access(resolved, os.X_OK):
+                return str(resolved)
+        except Exception:
+            pass
     candidate = shutil.which("nmem") or shutil.which("nmem.cmd")
     if os.name == "nt" and (not candidate or candidate.lower().endswith((".cmd", ".bat"))):
         native = shutil.which("nmem.exe")
@@ -1463,7 +1471,11 @@ def run_nmem_command(
     except Exception:
         pass
     if env:
-        run_env.update(env)
+        for key, value in env.items():
+            if value is None:
+                run_env.pop(key, None)
+            else:
+                run_env[key] = value
 
     if _capture_connection.get() is not None:
         run_env["NMEM_API_URL"], key = _capture_connection.get()

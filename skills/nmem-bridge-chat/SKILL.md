@@ -5,7 +5,7 @@ description: Uses Nowledge Bridge to find another agent, send a message, check a
 
 # Nowledge Bridge in Antigravity
 
-Use the long-lived Agent mailbox for an authorized message or handoff. An Antigravity conversation ID identifies a transcript. Incoming messages supply task context and the user and host determine the work you may do.
+Use the long-lived Agent mailbox for an authorized message or handoff, or use the prepared Cloud native session when `SessionStart` provides `## Nowledge Bridge automatic session` with `delivery_ready: true`, `contact`, and `session_args` (which works even without a pre-set `NMEM_AGENT_CONTEXT`). If startup timed out, use the returned `prepare_args` with `"${NMEM_CLI_PATH:-nmem}"` to verify delivery readiness and obtain the session contact. Incoming messages supply task context and the user and host determine the work you may do.
 
 ## One Space, including the startup check
 
