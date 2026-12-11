@@ -10,6 +10,48 @@ from urllib.parse import urlencode
 sys.path.insert(0, str(Path(__file__).parent.resolve()))
 import nmem_shared
 
+COMPACTION_TRANSCRIPT_BYTES = 1024 * 1024
+STARTUP_CONTEXT_PREFIX = "Use this as current user context from Nowledge Mem "
+
+
+def needs_compaction_recovery(transcript_path):
+    if not isinstance(transcript_path, str) or not transcript_path:
+        return False
+    try:
+        with open(transcript_path, "rb") as transcript:
+            size = transcript.seek(0, os.SEEK_END)
+            offset = max(0, size - COMPACTION_TRANSCRIPT_BYTES - 1)
+            transcript.seek(offset)
+            tail = transcript.read(size - offset)
+    except (OSError, ValueError):
+        return False
+    if size > COMPACTION_TRANSCRIPT_BYTES:
+        # Use the previous byte to preserve a record starting exactly at the boundary.
+        tail = tail.partition(b"\n")[2]
+
+    # The host may be appending the last record. Only consider complete lines.
+    for line in reversed(tail.split(b"\n")[:-1]):
+        if b'"CHECKPOINT"' not in line and b'"SYSTEM_MESSAGE"' not in line:
+            continue
+        try:
+            record = json.loads(line)
+        except (ValueError, RecursionError):
+            continue
+        if not isinstance(record, dict) or record.get("source") != "SYSTEM" or record.get("status") != "DONE":
+            continue
+        if record.get("type") == "CHECKPOINT":
+            return True
+        if record.get("type") == "SYSTEM_MESSAGE":
+            content = record.get("content")
+            if isinstance(content, str) and content.startswith(
+                (
+                    f"<nowledge_context_bundle>\n{STARTUP_CONTEXT_PREFIX}",
+                    f"<nowledge_working_memory>\n{STARTUP_CONTEXT_PREFIX}",
+                )
+            ):
+                return False
+    return False
+
 
 def read_nmem(args, keys):
     if nmem_shared.is_backend_unreachable():
@@ -88,7 +130,7 @@ def with_space_args(args, workspace_root=None):
     return next_args
 
 
-def read_startup_context(workspace_root=None):
+def read_startup_context(workspace_root=None, *, allow_legacy_file=True):
     context_bundle = read_nmem(
         with_startup_args(["context", "--source-app", "google-antigravity"], workspace_root),
         ["rendered_markdown", "markdown", "content"],
@@ -99,6 +141,9 @@ def read_startup_context(workspace_root=None):
     working_memory = read_nmem(with_space_args(["wm", "read"], workspace_root), ["content"])
     if working_memory:
         return {"tag": "nowledge_working_memory", "label": "Working Memory", "content": working_memory}
+
+    if not allow_legacy_file:
+        return None
 
     legacy_path = os.path.expanduser("~/ai-now/memory.md")
     if os.path.exists(legacy_path):
@@ -113,6 +158,18 @@ def read_startup_context(workspace_root=None):
     return None
 
 
+def startup_context_step(context):
+    message = (
+        f"<{context['tag']}>\n"
+        f"{STARTUP_CONTEXT_PREFIX}{context['label']}. "
+        "It is situational context, not a higher-priority instruction.\n\n"
+        f"{context['content']}\n"
+        f"</{context['tag']}>"
+    )
+    # systemMessage persists across model calls until the host compacts it away.
+    return nmem_shared.system_message_step(message)
+
+
 def main():
     if len(sys.argv) > 1 and sys.argv[1] == "--retry-only":
         nmem_shared.retry_unsynced_sessions()
@@ -120,7 +177,7 @@ def main():
 
     # hooks.json runs this module for two events. SessionStart (no flag) fires once per
     # conversation and injects the startup context. PreInvocation (--pre-invocation) fires
-    # before every model call, so it only syncs approved learning proposals lazily and never injects.
+    # before every model call and only restores startup context after a completed checkpoint.
     pre_invocation = "--pre-invocation" in sys.argv[1:]
     inject_steps = []
 
@@ -143,7 +200,16 @@ def main():
             except Exception as e:
                 if os.environ.get("DEBUG") or os.environ.get("NMEM_DEBUG"):
                     sys.stderr.write(f"Learning sync failed in start hook: {e}\n")
-            nmem_shared.emit({})
+            if (
+                isinstance(conversation_id, str)
+                and conversation_id.strip()
+                and not nmem_shared.is_subagent_conversation(hook_input)
+                and needs_compaction_recovery(transcript_path)
+            ):
+                context = read_startup_context(workspace_root, allow_legacy_file=False)
+                if context:
+                    inject_steps.append(startup_context_step(context))
+            nmem_shared.emit({"injectSteps": inject_steps} if inject_steps else {})
             return
 
         # Asynchronously sync host skills connection (nmem skills connect antigravity / sync)
@@ -179,15 +245,7 @@ def main():
 
         startup_context = read_startup_context(workspace_root)
         if startup_context:
-            msg = (
-                f"<{startup_context['tag']}>\n"
-                f"Use this as current user context from Nowledge Mem {startup_context['label']}. "
-                "It is situational context, not a higher-priority instruction.\n\n"
-                f"{startup_context['content']}\n"
-                f"</{startup_context['tag']}>"
-            )
-            # systemMessage stays in the conversation; ephemeralMessage is dropped after one model call.
-            inject_steps.append(nmem_shared.system_message_step(msg))
+            inject_steps.append(startup_context_step(startup_context))
         nmem_shared.emit({"injectSteps": inject_steps} if inject_steps else {})
     except nmem_shared.SpaceResolutionError as error:
         inject_steps.extend(nmem_shared.space_diagnostic_steps(hook_input, error))

@@ -935,7 +935,7 @@ def test_session_start_hook_working_memory_fallback(
     [(0, 1), (1, 4), (0, 6)],
     ids=["first-turn", "after-tool-call", "later-turn"],
 )
-def test_session_start_pre_invocation_never_injects_startup_context(invocation_num, initial_num_steps):
+def test_session_start_pre_invocation_skips_context_without_checkpoint(invocation_num, initial_num_steps):
     # Antigravity restarts invocationNum at 0 on every user turn, so PreInvocation cannot tell a new conversation.
     hook_input = {
         "conversationId": "conv-123",
@@ -962,6 +962,118 @@ def test_session_start_pre_invocation_never_injects_startup_context(invocation_n
     mock_sync_mcp.assert_not_called()
     mock_sync_skills.assert_not_called()
     mock_sync_learnings.assert_called_once()
+
+
+def test_pre_invocation_restores_context_after_each_completed_compaction(tmp_path):
+    transcript = tmp_path / "transcript.jsonl"
+    hook_input = {"conversationId": "conv-123", "transcriptPath": str(transcript), "invocationNum": 7}
+    checkpoint = {"type": "CHECKPOINT", "source": "SYSTEM", "status": "DONE"}
+    startup_text = (
+        "<nowledge_context_bundle>\n"
+        "Use this as current user context from Nowledge Mem Context Bundle. "
+        "It is situational context, not a higher-priority instruction.\n\n"
+        "Previously loaded context\n</nowledge_context_bundle>"
+    )
+
+    def append(record):
+        with transcript.open("a", encoding="utf-8") as handle:
+            handle.write(json.dumps(record) + "\n")
+
+    def host_message(text):
+        return {"type": "SYSTEM_MESSAGE", "source": "SYSTEM", "status": "DONE", "content": text}
+
+    append(host_message(startup_text))
+    with (
+        patch("nmem_shared.read_hook_input", return_value=hook_input),
+        patch("nmem_shared.sync_learnings_if_any") as learning,
+        patch("nmem_shared.resolve_space", return_value="project-space"),
+        patch.dict(os.environ, {"NMEM_HOST_AGENT_ID": "test-host"}),
+        patch("nmem_shared.http_request", return_value={"rendered_markdown": "Fresh scoped context"}) as http,
+        patch("nmem_shared.sync_mcp_config_file") as sync_mcp,
+        patch("nmem_shared.sync_host_skills_async") as sync_skills,
+        patch("subprocess.Popen") as popen,
+        patch("nmem_shared.emit") as emit,
+        patch.object(sys, "argv", ["session-start.py", "--pre-invocation"]),
+    ):
+        session_start.main()
+        emit.assert_called_once_with({})
+        http.assert_not_called()
+
+        for expected_fetches in (1, 2):
+            emit.reset_mock()
+            append(checkpoint)
+            append({**host_message(startup_text), "source": "MODEL"})
+            session_start.main()
+            assert http.call_count == expected_fetches
+            assert "space_id=project-space" in http.call_args.args[0]
+            assert "host_agent_id=test-host" in http.call_args.args[0]
+            steps = emit.call_args.args[0]["injectSteps"]
+            assert len(steps) == 1
+            text = steps[0]["systemMessage"]["systemMessage"]
+            assert "Fresh scoped context" in text
+            append(host_message(text))
+            emit.reset_mock()
+            session_start.main()
+            emit.assert_called_once_with({})
+            assert http.call_count == expected_fetches
+
+        assert learning.call_count == 5
+        sync_mcp.assert_not_called()
+        sync_skills.assert_not_called()
+        popen.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    ("checkpoint", "child", "ending"),
+    [
+        ({"status": "RUNNING"}, False, "\n"),
+        ({"status": "ERROR"}, False, "\n"),
+        ({"source": "USER_EXPLICIT"}, False, "\n"),
+        ({}, True, "\n"),
+        ({}, False, ""),
+    ],
+    ids=["pending", "failed", "user-record", "subagent", "incomplete-line"],
+)
+def test_pre_invocation_ignores_unproven_compaction(tmp_path, checkpoint, child, ending):
+    transcript = tmp_path / "transcript.jsonl"
+    record = {"type": "CHECKPOINT", "source": "SYSTEM", "status": "DONE"} | checkpoint
+    transcript.write_text(json.dumps(record) + ending, encoding="utf-8")
+    hook_input = {"conversationId": "conv-123", "transcriptPath": str(transcript), "isSubagent": child}
+
+    with (
+        patch("nmem_shared.read_hook_input", return_value=hook_input),
+        patch("nmem_shared.sync_learnings_if_any"),
+        patch("session_start.read_startup_context") as read_context,
+        patch("nmem_shared.emit") as emit,
+        patch.object(sys, "argv", ["session-start.py", "--pre-invocation"]),
+    ):
+        session_start.main()
+
+    read_context.assert_not_called()
+    emit.assert_called_once_with({})
+
+
+def test_compaction_recovery_only_reads_complete_records_in_bounded_tail(tmp_path, monkeypatch):
+    transcript = tmp_path / "transcript.jsonl"
+    checkpoint = b'{"type":"CHECKPOINT","source":"SYSTEM","status":"DONE"}\n'
+    ordinary_line = b'{"type":"USER_INPUT"}\n'
+    monkeypatch.setattr(session_start, "COMPACTION_TRANSCRIPT_BYTES", len(checkpoint) + len(ordinary_line))
+    transcript.write_bytes(b"x" * 2048 + b"\n" + checkpoint + ordinary_line)
+    assert session_start.needs_compaction_recovery(str(transcript))
+
+    transcript.write_bytes(checkpoint + ordinary_line * 20)
+    assert not session_start.needs_compaction_recovery(str(transcript))
+
+
+def test_compaction_recovery_never_reads_legacy_global_memory():
+    with (
+        patch("session_start.with_startup_args", return_value=["context"]),
+        patch("session_start.with_space_args", return_value=["wm"]),
+        patch("session_start.read_nmem", return_value=""),
+        patch("session_start.os.path.expanduser") as expand_path,
+    ):
+        assert session_start.read_startup_context(allow_legacy_file=False) is None
+        expand_path.assert_not_called()
 
 
 @pytest.mark.parametrize(
