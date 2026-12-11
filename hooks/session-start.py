@@ -12,18 +12,19 @@ import nmem_shared
 
 COMPACTION_TRANSCRIPT_BYTES = 1024 * 1024
 STARTUP_CONTEXT_PREFIX = "Use this as current user context from Nowledge Mem "
+RECOVERY_HTTP_TIMEOUT = 0.5
 
 
 def needs_compaction_recovery(transcript_path):
     if not isinstance(transcript_path, str) or not transcript_path:
         return False
     try:
-        with open(transcript_path, "rb") as transcript:
+        with Path(transcript_path).expanduser().open("rb") as transcript:
             size = transcript.seek(0, os.SEEK_END)
             offset = max(0, size - COMPACTION_TRANSCRIPT_BYTES - 1)
             transcript.seek(offset)
             tail = transcript.read(size - offset)
-    except (OSError, ValueError):
+    except (OSError, RuntimeError, ValueError):
         return False
     if size > COMPACTION_TRANSCRIPT_BYTES:
         # Use the previous byte to preserve a record starting exactly at the boundary.
@@ -43,17 +44,14 @@ def needs_compaction_recovery(transcript_path):
             return True
         if record.get("type") == "SYSTEM_MESSAGE":
             content = record.get("content")
-            if isinstance(content, str) and content.startswith(
-                (
-                    f"<nowledge_context_bundle>\n{STARTUP_CONTEXT_PREFIX}",
-                    f"<nowledge_working_memory>\n{STARTUP_CONTEXT_PREFIX}",
-                )
-            ):
-                return False
+            if isinstance(content, str):
+                for tag in ("nowledge_context_bundle", "nowledge_working_memory"):
+                    if f"\n<{tag}>\n{STARTUP_CONTEXT_PREFIX}" in "\n" + content:
+                        return False
     return False
 
 
-def read_nmem(args, keys):
+def read_nmem(args, keys, *, recovery=False):
     if nmem_shared.is_backend_unreachable():
         return ""
 
@@ -73,7 +71,7 @@ def read_nmem(args, keys):
         if index and "space_id" in query:
             query["space"] = query.pop("space_id")
         endpoint = path + ("?" + urlencode(query) if query else "")
-        res = nmem_shared.http_request(endpoint, method="GET", timeout=1.5)
+        res = nmem_shared.http_request(endpoint, method="GET", timeout=RECOVERY_HTTP_TIMEOUT if recovery else 1.5)
         if isinstance(res, dict) and not res.get("error") and not res.get("_http_error"):
             for key in keys:
                 val = res.get(key)
@@ -81,6 +79,9 @@ def read_nmem(args, keys):
                     return val.strip()
         if nmem_shared.is_backend_unreachable():
             return ""
+
+    if recovery:
+        return ""
 
     cmd_args = ["--json"] + args
     try:
@@ -122,27 +123,20 @@ def with_startup_args(args, workspace_root=None):
     return next_args
 
 
-def with_space_args(args, workspace_root=None):
-    next_args = list(args)
-    space = nmem_shared.resolve_space(workspace_root, validate_explicit=True)
-    if space and "--space" not in next_args:
-        next_args.extend(["--space", space])
-    return next_args
-
-
-def read_startup_context(workspace_root=None, *, allow_legacy_file=True):
-    context_bundle = read_nmem(
-        with_startup_args(["context", "--source-app", "google-antigravity"], workspace_root),
-        ["rendered_markdown", "markdown", "content"],
-    )
+def read_startup_context(workspace_root=None, *, recovery=False):
+    context_args = with_startup_args(["context", "--source-app", "google-antigravity"], workspace_root)
+    context_bundle = read_nmem(context_args, ["rendered_markdown", "markdown", "content"], recovery=recovery)
     if context_bundle:
         return {"tag": "nowledge_context_bundle", "label": "Context Bundle", "content": context_bundle}
 
-    working_memory = read_nmem(with_space_args(["wm", "read"], workspace_root), ["content"])
+    wm_args = ["wm", "read"]
+    if "--space" in context_args:
+        wm_args.extend(["--space", context_args[context_args.index("--space") + 1]])
+    working_memory = read_nmem(wm_args, ["content"], recovery=recovery)
     if working_memory:
         return {"tag": "nowledge_working_memory", "label": "Working Memory", "content": working_memory}
 
-    if not allow_legacy_file:
+    if recovery:
         return None
 
     legacy_path = os.path.expanduser("~/ai-now/memory.md")
@@ -206,7 +200,7 @@ def main():
                 and not nmem_shared.is_subagent_conversation(hook_input)
                 and needs_compaction_recovery(transcript_path)
             ):
-                context = read_startup_context(workspace_root, allow_legacy_file=False)
+                context = read_startup_context(workspace_root, recovery=True)
                 if context:
                     inject_steps.append(startup_context_step(context))
             nmem_shared.emit({"injectSteps": inject_steps} if inject_steps else {})

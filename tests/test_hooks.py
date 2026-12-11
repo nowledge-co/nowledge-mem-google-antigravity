@@ -1011,7 +1011,7 @@ def test_pre_invocation_restores_context_after_each_completed_compaction(tmp_pat
             assert len(steps) == 1
             text = steps[0]["systemMessage"]["systemMessage"]
             assert "Fresh scoped context" in text
-            append(host_message(text))
+            append(host_message("Host wrapper\n" + text))
             emit.reset_mock()
             session_start.main()
             emit.assert_called_once_with({})
@@ -1059,21 +1059,30 @@ def test_compaction_recovery_only_reads_complete_records_in_bounded_tail(tmp_pat
     ordinary_line = b'{"type":"USER_INPUT"}\n'
     monkeypatch.setattr(session_start, "COMPACTION_TRANSCRIPT_BYTES", len(checkpoint) + len(ordinary_line))
     transcript.write_bytes(b"x" * 2048 + b"\n" + checkpoint + ordinary_line)
-    assert session_start.needs_compaction_recovery(str(transcript))
+    assert session_start.needs_compaction_recovery("~/transcript.jsonl")
 
     transcript.write_bytes(checkpoint + ordinary_line * 20)
     assert not session_start.needs_compaction_recovery(str(transcript))
 
 
-def test_compaction_recovery_never_reads_legacy_global_memory():
+def test_compaction_recovery_uses_short_http_fallbacks_without_cli_or_global_file():
     with (
-        patch("session_start.with_startup_args", return_value=["context"]),
-        patch("session_start.with_space_args", return_value=["wm"]),
-        patch("session_start.read_nmem", return_value=""),
+        patch("session_start.with_startup_args", return_value=["context", "--space", "project-space"]),
+        patch("nmem_shared.http_request", return_value={}) as http,
+        patch("nmem_shared.run_nmem_command") as cli,
         patch("session_start.os.path.expanduser") as expand_path,
     ):
-        assert session_start.read_startup_context(allow_legacy_file=False) is None
+        assert session_start.read_startup_context(recovery=True) is None
         expand_path.assert_not_called()
+
+    cli.assert_not_called()
+    assert [call.args[0] for call in http.call_args_list] == [
+        "/context/bundle?space_id=project-space",
+        "/context?space=project-space",
+        "/agent/working-memory?space_id=project-space",
+        "/working-memory?space=project-space",
+    ]
+    assert all(call.kwargs["timeout"] == 0.5 for call in http.call_args_list)
 
 
 @pytest.mark.parametrize(
