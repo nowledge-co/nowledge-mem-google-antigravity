@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.1.12 - Unreleased
+
+- Clarify first-use Space selection, native receipt and role inbox checks in /nmem-bridge-chat.
+
 ## 0.1.11 - 2026-12-10
 
 - Enable the Bridge `SessionStart` inbox check by default whenever `NMEM_AGENT_CONTEXT` is configured (set `NMEM_BRIDGE_INBOX_ON_START=0` to opt out; stays quiet when `NMEM_AGENT_CONTEXT` is unset).

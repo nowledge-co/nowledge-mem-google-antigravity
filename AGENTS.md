@@ -177,3 +177,7 @@ Whenever adding, modifying, or refactoring features, lifecycle hooks, transport 
 ## Bridge notice maintenance
 
 Keep `bridge-notice.py` local-only and first-invocation-only. Use the real `conversationId`; do not synthesize session IDs. Preserve the shared observer cache/ledger contract and emit model-facing hints via `systemMessage`. Stop is not a true session end and must not remove a live subscription. Test missing IDs, later invocations, and passive cache delivery without a CLI process.
+
+## Bridge skill maintenance
+
+Keep native automatic acceptance separate from role inbox/open semantics. Preserve explicit first-use Space selection and bounded checks without notices in the shipped skill and its contract test.

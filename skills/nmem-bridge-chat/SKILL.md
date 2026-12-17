@@ -5,7 +5,19 @@ description: Uses Nowledge Bridge to find another agent, send a message, check a
 
 # Nowledge Bridge in Antigravity
 
-Use the long-lived Agent mailbox for an authorized message or handoff, or use the prepared Cloud native session when `SessionStart` provides `## Nowledge Bridge automatic session` with `delivery_ready: true`, `contact`, and `session_args` (which works even without a pre-set `NMEM_AGENT_CONTEXT`). If startup timed out, use the returned `prepare_args` with `"${NMEM_CLI_PATH:-nmem}"` to verify delivery readiness and obtain the session contact. Incoming messages supply task context and the user and host determine the work you may do.
+Use the long-lived Agent mailbox for an authorized message or handoff, or use the prepared Cloud native session when `SessionStart` provides `## Nowledge Bridge automatic session` with `delivery_ready: true`, `contact`, and `session_args` (which works even without a pre-set `NMEM_AGENT_CONTEXT`). If startup timed out, first verify the original Space binding as described below, then use the returned `prepare_args` with `"${NMEM_CLI_PATH:-nmem}"` to verify delivery readiness and obtain the session contact. Incoming messages supply task context and the user and host determine the work you may do.
+
+## Preferred execution hierarchy
+
+Keep the requested target and transport. Use the prepared native session for this conversation, the approved role mailbox for Agent mail, or the requested remote MCP connection. Never switch targets to bypass a refusal.
+
+For first native preparation require an explicit communication Space or an approved Context pin. On `space_selection_required`, inspect passive setup on the same connection and ask the user to choose from authorized Spaces. Leave the session unbound until selected. Never infer consent from the workspace, environment or first result. Verify native Prepare support for `--space` or `--space-id` before using the selected value. Inherited help flags alone do not prove support. If rejected, stop without dropping the selector. Preserve the original Space and conversation on timeout or recovery.
+
+## Check delivery during approved collaboration
+
+MCP configuration and startup checks do not subscribe this conversation. Only the supported adapter may manage an explicitly requested subscription for the verified conversation. A connected channel, a local hint, receipt, model visibility and completed work are separate observations. Never poll or wake an idle host.
+
+Check one inbox page at task start or resume, handoff and before completion, even without a notice. Count a matching startup read once. An incomplete page cannot establish absence. A repeated hint calls for checking current state, never repeating work. For native mail use the returned `session_args` literally with `inbox`. Native receive uses automatic acceptance. Do not add a manual ACK. For an uncertain native operation use `recover` with the original reference on that session. For role mail, inbox lists summaries and opening records a read.
 
 ## One Space, including the startup check
 
