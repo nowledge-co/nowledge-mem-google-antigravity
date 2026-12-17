@@ -5008,3 +5008,13 @@ def test_file_lock_default_wait_retains_bounded_budget(tmp_path):
         assert holder.acquired
     with nmem_shared.FileLock(lock_path, blocking=False):
         pass
+
+
+def test_bridge_guide_preserves_native_and_role_delivery_boundaries():
+    guide = (PLUGIN_ROOT / "skills/nmem-bridge-chat/SKILL.md").read_text(encoding="utf-8")
+    assert "space_selection_required" in guide
+    assert "Inherited help flags alone do not prove support" in guide
+    assert "before completion, even without a notice" in guide
+    assert "Native receive uses automatic acceptance" in guide
+    assert "opening records a read" in guide
+    assert "`recover` with the original reference" in guide

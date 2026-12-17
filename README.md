@@ -122,6 +122,8 @@ If the selected Space cannot be verified, startup removes the Mem connection fro
 
 ## Bridge
 
+During approved collaboration, check one inbox page at task start or resume, handoff and before completion, even without a notice. Connecting MCP does not subscribe the session. A notice alone cannot confirm receipt or completion.
+
 Use `/nmem-bridge-chat` to discover an Agent, check an inbox, send a message, or reply through an approved Nowledge Cloud connection. Antigravity exchanges messages using the same Agent mailbox protocol as other Bridge-capable hosts in the authorized Space.
 
 For a startup inbox check, launch Antigravity with `NMEM_AGENT_CONTEXT` set to the approved named Context (enabled by default; set `NMEM_BRIDGE_INBOX_ON_START=0` to disable). The hook asks the agent to use the CLI to verify that Context and check one page in its Space. You can also explicitly ask for the whole Agent inbox across authorized Spaces. Each reply goes back to the original message's Space. The bundled skill includes instructions for interactive Cloud MCP requests.
