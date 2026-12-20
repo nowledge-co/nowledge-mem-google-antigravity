@@ -3967,6 +3967,125 @@ def test_bridge_start_skips_local_backend_and_subagents_and_opt_out_and_fits_hoo
     assert called == []
 
 
+def test_bridge_start_stays_silent_on_feature_disabled_without_explicit_context(monkeypatch, capsys):
+    hook = import_module_from_path("bridge_start", str(HOOKS_DIR / "bridge-start.py"))
+    _clear_bridge_env(monkeypatch)
+    monkeypatch.setattr(nmem_shared, "read_hook_input", lambda: {"conversationId": "conv-ext-1"})
+    monkeypatch.setattr(nmem_shared, "_nmem_command", lambda: "/usr/bin/nmem")
+    monkeypatch.setattr(
+        nmem_shared,
+        "run_nmem_command",
+        lambda args, **kw: subprocess.CompletedProcess(
+            ["nmem", *args],
+            1,
+            json.dumps({"error_code": "feature_disabled", "http_status": 403}),
+            "",
+        ),
+    )
+    hook.main()
+    assert json.loads(capsys.readouterr().out) == {}
+
+
+def test_bridge_start_surfaces_feature_disabled_when_explicit_context_is_configured(monkeypatch, capsys):
+    hook = import_module_from_path("bridge_start", str(HOOKS_DIR / "bridge-start.py"))
+    _clear_bridge_env(monkeypatch)
+    monkeypatch.setenv("NMEM_BRIDGE_INBOX_ON_START", "0")
+    monkeypatch.setenv("NMEM_AGENT_CONTEXT", "approved-role")
+    monkeypatch.setattr(nmem_shared, "read_hook_input", lambda: {"conversationId": "conv-ext-2"})
+    monkeypatch.setattr(nmem_shared, "_nmem_command", lambda: "/usr/bin/nmem")
+    selection = {
+        "scope": {
+            "store_id": "store-1",
+            "store_incarnation": "inc-1",
+            "workspace_id": None,
+            "space_id": "dev-team",
+        },
+        "address": {
+            "agent_id": "antigravity-role",
+            "identity_birth": "birth-1",
+            "custodian_id": "cust-1",
+            "attachment_id": "att-1",
+            "attachment_generation": 1,
+        },
+    }
+
+    def fake_run(args, **kw):
+        if args[:4] == ["--json", "agents", "context", "show"]:
+            return subprocess.CompletedProcess(
+                ["nmem", *args],
+                0,
+                json.dumps(
+                    {
+                        "name": "approved-role",
+                        "configured": True,
+                        "revision": "a" * 64,
+                        "selection": selection,
+                    }
+                ),
+                "",
+            )
+        return subprocess.CompletedProcess(
+            ["nmem", *args],
+            1,
+            json.dumps({"error_code": "feature_disabled", "http_status": 403}),
+            "",
+        )
+
+    monkeypatch.setattr(nmem_shared, "run_nmem_command", fake_run)
+    hook.main()
+    output = json.loads(capsys.readouterr().out)
+    msg = output["injectSteps"][0]["systemMessage"]["systemMessage"]
+    observation = json.loads(msg.split("\n\n")[1])
+    assert observation["error_code"] == "feature_disabled"
+    assert observation["name"] == "approved-role"
+
+
+def test_bridge_start_forwards_explicit_workspace_space_and_fails_closed_on_malformed_space(
+    monkeypatch, capsys, tmp_path
+):
+    hook = import_module_from_path("bridge_start", str(HOOKS_DIR / "bridge-start.py"))
+    _clear_bridge_env(monkeypatch)
+    monkeypatch.setattr(nmem_shared, "_nmem_command", lambda: "/usr/bin/nmem")
+    monkeypatch.setattr(nmem_shared, "get_plugin_config", lambda: {})
+
+    ws_valid = tmp_path / "proj-valid"
+    (ws_valid / ".nowledge").mkdir(parents=True)
+    (ws_valid / ".nowledge" / "config.json").write_text(json.dumps({"space": "dev-team"}), encoding="utf-8")
+
+    captured_envs = []
+
+    def fake_run(args, **kw):
+        captured_envs.append(kw.get("env"))
+        return subprocess.CompletedProcess(
+            ["nmem", *args], 0, json.dumps(_sample_antigravity_prepare_reply("conv-ws-1")), ""
+        )
+
+    monkeypatch.setattr(
+        nmem_shared,
+        "read_hook_input",
+        lambda: {"conversationId": "conv-ws-1", "workspacePaths": [str(ws_valid)]},
+    )
+    monkeypatch.setattr(nmem_shared, "run_nmem_command", fake_run)
+    hook.main()
+    output = json.loads(capsys.readouterr().out)
+    assert captured_envs == [{"NMEM_SPACE": "dev-team"}]
+    assert "Bridge is prepared" in output["injectSteps"][0]["systemMessage"]["systemMessage"]
+
+    # Malformed workspace Space declaration must fail closed without invoking prepare.
+    ws_bad = tmp_path / "proj-bad"
+    (ws_bad / ".nowledge").mkdir(parents=True)
+    (ws_bad / ".nowledge" / "config.json").write_text("{not-json", encoding="utf-8")
+    captured_envs.clear()
+    monkeypatch.setattr(
+        nmem_shared,
+        "read_hook_input",
+        lambda: {"conversationId": "conv-ws-2", "workspacePaths": [str(ws_bad)]},
+    )
+    hook.main()
+    assert json.loads(capsys.readouterr().out) == {}
+    assert captured_envs == []
+
+
 def test_long_thread_incremental_append_uses_verified_checkpoint_and_idempotency_key():
     stored = [
         {"id": f"msgocc_{i}", "role": "user" if i % 2 == 0 else "assistant", "content": f"msg-{i}"} for i in range(1351)

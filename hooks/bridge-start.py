@@ -7,6 +7,7 @@ import os
 import re
 import subprocess
 import time
+from pathlib import Path
 from typing import Any
 
 import nmem_shared
@@ -127,6 +128,22 @@ def _timeout_prepare_args(conversation_id: str, context_name: str = "") -> list[
 def _context_space_selector(selected_space: str) -> str | None:
     raw = os.environ.get("NMEM_SPACE")
     return raw if raw == selected_space else (raw or "").strip() or None
+
+
+def _explicit_configured_space(workspace_root: Any) -> str | None:
+    """Return an explicit non-env workspace or plugin Space without network I/O or default fallback."""
+    if os.environ.get("NMEM_SPACE", "").strip() or os.environ.get("NMEM_SPACE_ID", "").strip():
+        return None
+    if workspace_root is not None:
+        workspace_space = nmem_shared._read_explicit_workspace_space(Path(workspace_root).resolve())
+        if workspace_space:
+            return workspace_space
+    plugin_cfg = nmem_shared.get_plugin_config()
+    if isinstance(plugin_cfg, dict):
+        plugin_space = plugin_cfg.get("space") or plugin_cfg.get("space_id")
+        if isinstance(plugin_space, str) and plugin_space.strip():
+            return plugin_space.strip()
+    return None
 
 
 def _run_nmem_outcome(
@@ -256,7 +273,16 @@ def _automatic_session_observation(
     if revision is not None:
         base_args.append(f"--expected-context-revision={revision}")
 
-    child_env = {"NMEM_SPACE": requested_space} if context_name else None
+    child_env: dict[str, Any] | None = None
+    if context_name:
+        child_env = {"NMEM_SPACE": requested_space}
+    else:
+        try:
+            explicit_space = _explicit_configured_space(workspace_root)
+        except nmem_shared.SpaceResolutionError:
+            return None
+        if explicit_space:
+            child_env = {"NMEM_SPACE": explicit_space}
 
     remaining = deadline - time.monotonic()
     if remaining <= 0:
@@ -454,6 +480,8 @@ def _automatic_session_observation(
 
 def _render_automatic_session_context(observation: dict[str, Any]) -> str:
     if observation.get("backend") == "local":
+        return ""
+    if observation.get("error_code") == "feature_disabled" and not observation.get("name"):
         return ""
     public = {
         key: value

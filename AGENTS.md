@@ -15,7 +15,7 @@ This plugin is a hybrid integration of the user's Nowledge Mem knowledge base an
 
 ## 2. Hook Development Constraints
 
-* The Bridge `SessionStart` hook runs by default whenever `NMEM_AGENT_CONTEXT` is set (opt out with `NMEM_BRIDGE_INBOX_ON_START=0`) and emits a CLI-only, single-Space inbox instruction for the configured Context. Keep mailbox I/O in the agent turn. Identity-wide CLI reads and Remote MCP require a separate user request.
+* The Bridge `SessionStart` hook automatically runs bounded (`3.0s`) Cloud session preparation (`bridge session --host=antigravity --session-id=<conversationId> prepare --cloud-only`) for root conversations without requiring `NMEM_AGENT_CONTEXT` (opt out with `NMEM_BRIDGE_SESSION_MAILBOX=0`), staying silent on Local backends and unconfigured `feature_disabled` Cloud accounts while forwarding explicit workspace/plugin Space config (never falling back to `default`). Whenever `NMEM_AGENT_CONTEXT` is set (opt out with `NMEM_BRIDGE_INBOX_ON_START=0`), it also emits a CLI-only, single-Space inbox instruction for the configured Context. Keep message reads and replies in the agent turn. Identity-wide CLI reads and Remote MCP require a separate user request.
 
 When modifying or adding hook scripts under `hooks/` and configuring them in `hooks.json`, adhere to the following rules:
 
