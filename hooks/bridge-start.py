@@ -7,7 +7,6 @@ import os
 import re
 import subprocess
 import time
-from pathlib import Path
 from typing import Any
 
 import nmem_shared
@@ -131,19 +130,10 @@ def _context_space_selector(selected_space: str) -> str | None:
 
 
 def _explicit_configured_space(workspace_root: Any) -> str | None:
-    """Return an explicit non-env workspace or plugin Space without network I/O or default fallback."""
+    """Return an explicit non-env workspace, plugin-root, or plugin-storage Space without global/default fallback."""
     if os.environ.get("NMEM_SPACE", "").strip() or os.environ.get("NMEM_SPACE_ID", "").strip():
         return None
-    if workspace_root is not None:
-        workspace_space = nmem_shared._read_explicit_workspace_space(Path(workspace_root).resolve())
-        if workspace_space:
-            return workspace_space
-    plugin_cfg = nmem_shared.get_plugin_config()
-    if isinstance(plugin_cfg, dict):
-        plugin_space = plugin_cfg.get("space") or plugin_cfg.get("space_id")
-        if isinstance(plugin_space, str) and plugin_space.strip():
-            return plugin_space.strip()
-    return None
+    return nmem_shared.resolve_explicit_local_space(workspace_root, allow_process_cwd=False)
 
 
 def _run_nmem_outcome(

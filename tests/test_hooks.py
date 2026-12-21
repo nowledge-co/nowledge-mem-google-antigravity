@@ -4086,6 +4086,52 @@ def test_bridge_start_forwards_explicit_workspace_space_and_fails_closed_on_malf
     assert captured_envs == []
 
 
+def test_bridge_start_prefers_plugin_root_space_over_plugin_storage_and_omits_when_absent(
+    monkeypatch, capsys, tmp_path
+):
+    hook = import_module_from_path("bridge_start", str(HOOKS_DIR / "bridge-start.py"))
+    _clear_bridge_env(monkeypatch)
+    monkeypatch.setattr(nmem_shared, "_nmem_command", lambda: "/usr/bin/nmem")
+    monkeypatch.setattr(nmem_shared, "get_existing_spaces", lambda: None)
+
+    ws_empty = tmp_path / "empty-workspace"
+    ws_empty.mkdir()
+    fake_plugin_root = tmp_path / "plugin-install"
+    (fake_plugin_root / "hooks").mkdir(parents=True)
+    (fake_plugin_root / ".config.json").write_text(json.dumps({"space": "work"}), encoding="utf-8")
+    monkeypatch.setattr(nmem_shared, "__file__", str(fake_plugin_root / "hooks" / "nmem_shared.py"))
+    monkeypatch.setattr(nmem_shared, "get_plugin_config", lambda: {"space": "personal"})
+
+    captured_envs = []
+
+    def fake_run(args, **kw):
+        captured_envs.append(kw.get("env"))
+        return subprocess.CompletedProcess(
+            ["nmem", *args], 0, json.dumps(_sample_antigravity_prepare_reply("conv-prec-1")), ""
+        )
+
+    monkeypatch.setattr(
+        nmem_shared,
+        "read_hook_input",
+        lambda: {"conversationId": "conv-prec-1", "workspacePaths": [str(ws_empty)]},
+    )
+    monkeypatch.setattr(nmem_shared, "run_nmem_command", fake_run)
+
+    # Precedence must agree with nmem_shared._resolve_space_selection: plugin root ("work") beats plugin storage ("personal").
+    assert nmem_shared._resolve_space_selection(ws_empty) == "work"
+    hook.main()
+    capsys.readouterr()
+    assert captured_envs == [{"NMEM_SPACE": "work"}]
+
+    # When all explicit local sources are absent, no NMEM_SPACE selector is injected.
+    (fake_plugin_root / ".config.json").unlink()
+    monkeypatch.setattr(nmem_shared, "get_plugin_config", lambda: {})
+    captured_envs.clear()
+    hook.main()
+    capsys.readouterr()
+    assert captured_envs == [None]
+
+
 def test_long_thread_incremental_append_uses_verified_checkpoint_and_idempotency_key():
     stored = [
         {"id": f"msgocc_{i}", "role": "user" if i % 2 == 0 else "assistant", "content": f"msg-{i}"} for i in range(1351)

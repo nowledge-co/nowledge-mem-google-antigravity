@@ -731,6 +731,54 @@ def resolve_space(
     )
 
 
+def resolve_explicit_local_space(
+    cwd: str | Path | None,
+    *,
+    validate_explicit: bool = False,
+    validation_out: list[bool] | None = None,
+    allow_process_cwd: bool = True,
+) -> str | None:
+    """Resolve explicit workspace, plugin-root, or plugin-storage Space without global/default fallback."""
+    plugin_root = Path(__file__).parent.parent.resolve()
+    target_dir = Path(cwd).resolve() if cwd else (Path.cwd().resolve() if allow_process_cwd else None)
+
+    # 2-3. Check documented explicit workspace config files.
+    if target_dir is not None:
+        workspace_space = _read_explicit_workspace_space(target_dir)
+        if workspace_space:
+            if validate_explicit:
+                confirmed = _validate_explicit_workspace_space(workspace_space, target_dir)
+                if validation_out is not None:
+                    validation_out[:] = [confirmed]
+            return workspace_space
+        if validation_out is not None and cwd is not None:
+            # Only an identified workspace can prove its declaration was removed.
+            # Process-cwd fallback remains selection evidence, not recovery evidence.
+            validation_out[:] = [True]
+
+    # 4. Check plugin root .config.json if distinct from workspace root
+    if target_dir is None or plugin_root != target_dir:
+        plugin_root_cfg = plugin_root / ".config.json"
+        if plugin_root_cfg.is_file():
+            try:
+                data = json.loads(plugin_root_cfg.read_text(encoding="utf-8"))
+                if isinstance(data, dict):
+                    p_space = data.get("space") or data.get("space_id")
+                    if isinstance(p_space, str) and p_space.strip():
+                        return p_space.strip()
+            except Exception:
+                pass
+
+    # 5. Check plugin storage config file (~/.nowledge-mem/plugins/antigravity/config.json)
+    plugin_cfg = get_plugin_config()
+    if isinstance(plugin_cfg, dict):
+        plugin_space = plugin_cfg.get("space") or plugin_cfg.get("space_id")
+        if isinstance(plugin_space, str) and plugin_space.strip():
+            return plugin_space.strip()
+
+    return None
+
+
 def _resolve_space_selection(
     cwd: str | Path | None,
     *,
@@ -758,39 +806,15 @@ def _resolve_space_selection(
         return env_space
 
     target_dir = Path(cwd).resolve() if cwd else Path.cwd().resolve()
-    plugin_root = Path(__file__).parent.parent.resolve()
 
-    # 2-3. Check documented explicit workspace config files.
-    workspace_space = _read_explicit_workspace_space(target_dir)
-    if workspace_space:
-        if validate_explicit:
-            confirmed = _validate_explicit_workspace_space(workspace_space, target_dir)
-            if validation_out is not None:
-                validation_out[:] = [confirmed]
-        return workspace_space
-    if validation_out is not None and cwd is not None:
-        # Only an identified workspace can prove its declaration was removed.
-        # Process-cwd fallback remains selection evidence, not recovery evidence.
-        validation_out[:] = [True]
-
-    # 4. Check plugin root .config.json if distinct from workspace root
-    if plugin_root != target_dir:
-        plugin_root_cfg = plugin_root / ".config.json"
-        if plugin_root_cfg.is_file():
-            try:
-                data = json.loads(plugin_root_cfg.read_text(encoding="utf-8"))
-                if isinstance(data, dict):
-                    p_space = data.get("space") or data.get("space_id")
-                    if isinstance(p_space, str) and p_space.strip():
-                        return p_space.strip()
-            except Exception:
-                pass
-
-    # 5. Check plugin storage config file (~/.nowledge-mem/plugins/antigravity/config.json)
-    plugin_cfg = get_plugin_config()
-    plugin_space = plugin_cfg.get("space") or plugin_cfg.get("space_id")
-    if isinstance(plugin_space, str) and plugin_space.strip():
-        return plugin_space.strip()
+    # 2-5. Check explicit workspace, plugin-root, and plugin-storage Space config.
+    local_space = resolve_explicit_local_space(
+        cwd,
+        validate_explicit=validate_explicit,
+        validation_out=validation_out,
+    )
+    if local_space:
+        return local_space
 
     # 6. Check global config file (~/.nowledge-mem/config.json)
     config_file = Path("~/.nowledge-mem/config.json").expanduser()
