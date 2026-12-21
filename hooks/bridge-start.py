@@ -129,6 +129,13 @@ def _context_space_selector(selected_space: str) -> str | None:
     return raw if raw == selected_space else (raw or "").strip() or None
 
 
+def _explicit_configured_space(workspace_root: Any) -> str | None:
+    """Return an explicit non-env workspace, plugin-root, or plugin-storage Space without global/default fallback."""
+    if os.environ.get("NMEM_SPACE", "").strip() or os.environ.get("NMEM_SPACE_ID", "").strip():
+        return None
+    return nmem_shared.resolve_explicit_local_space(workspace_root, allow_process_cwd=False)
+
+
 def _run_nmem_outcome(
     args: list[str],
     *,
@@ -256,7 +263,16 @@ def _automatic_session_observation(
     if revision is not None:
         base_args.append(f"--expected-context-revision={revision}")
 
-    child_env = {"NMEM_SPACE": requested_space} if context_name else None
+    child_env: dict[str, Any] | None = None
+    if context_name:
+        child_env = {"NMEM_SPACE": requested_space}
+    else:
+        try:
+            explicit_space = _explicit_configured_space(workspace_root)
+        except nmem_shared.SpaceResolutionError:
+            return None
+        if explicit_space:
+            child_env = {"NMEM_SPACE": explicit_space}
 
     remaining = deadline - time.monotonic()
     if remaining <= 0:
@@ -454,6 +470,8 @@ def _automatic_session_observation(
 
 def _render_automatic_session_context(observation: dict[str, Any]) -> str:
     if observation.get("backend") == "local":
+        return ""
+    if observation.get("error_code") == "feature_disabled" and not observation.get("name"):
         return ""
     public = {
         key: value
