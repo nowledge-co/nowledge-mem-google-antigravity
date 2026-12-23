@@ -964,7 +964,8 @@ def test_session_start_pre_invocation_skips_context_without_checkpoint(invocatio
     mock_sync_learnings.assert_called_once()
 
 
-def test_pre_invocation_restores_context_after_each_completed_compaction(tmp_path):
+@pytest.mark.parametrize("source", ["SYSTEM", "SYSTEM_SDK"])
+def test_pre_invocation_restores_context_after_each_completed_compaction(tmp_path, source):
     transcript = tmp_path / "transcript.jsonl"
     hook_input = {"conversationId": "conv-123", "transcriptPath": str(transcript), "invocationNum": 7}
     checkpoint = {"type": "CHECKPOINT", "source": "SYSTEM", "status": "DONE"}
@@ -1011,13 +1012,21 @@ def test_pre_invocation_restores_context_after_each_completed_compaction(tmp_pat
             assert len(steps) == 1
             text = steps[0]["systemMessage"]["systemMessage"]
             assert "Fresh scoped context" in text
-            append(host_message("Host wrapper\n" + text))
+            append({**host_message("Host wrapper\n" + text), "source": source})
+            append({"type": "TOOL_CALL", "source": "MODEL", "status": "DONE"})
             emit.reset_mock()
             session_start.main()
             emit.assert_called_once_with({})
             assert http.call_count == expected_fetches
 
-        assert learning.call_count == 5
+            hook_input["invocationNum"] = 0
+            append({"source": "USER_EXPLICIT", "content": "Next turn"})
+            emit.reset_mock()
+            session_start.main()
+            emit.assert_called_once_with({})
+            assert http.call_count == expected_fetches
+
+        assert learning.call_count == 7
         sync_mcp.assert_not_called()
         sync_skills.assert_not_called()
         popen.assert_not_called()
@@ -1029,10 +1038,11 @@ def test_pre_invocation_restores_context_after_each_completed_compaction(tmp_pat
         ({"status": "RUNNING"}, False, "\n"),
         ({"status": "ERROR"}, False, "\n"),
         ({"source": "USER_EXPLICIT"}, False, "\n"),
+        ({"source": "SYSTEM_SDK"}, False, "\n"),
         ({}, True, "\n"),
         ({}, False, ""),
     ],
-    ids=["pending", "failed", "user-record", "subagent", "incomplete-line"],
+    ids=["pending", "failed", "user-record", "sdk-record", "subagent", "incomplete-line"],
 )
 def test_pre_invocation_ignores_unproven_compaction(tmp_path, checkpoint, child, ending):
     transcript = tmp_path / "transcript.jsonl"

@@ -38,11 +38,12 @@ def needs_compaction_recovery(transcript_path):
             record = json.loads(line)
         except (ValueError, RecursionError):
             continue
-        if not isinstance(record, dict) or record.get("source") != "SYSTEM" or record.get("status") != "DONE":
+        if not isinstance(record, dict) or record.get("status") != "DONE":
             continue
-        if record.get("type") == "CHECKPOINT":
+        source = record.get("source")
+        if record.get("type") == "CHECKPOINT" and source == "SYSTEM":
             return True
-        if record.get("type") == "SYSTEM_MESSAGE":
+        if record.get("type") == "SYSTEM_MESSAGE" and source in ("SYSTEM", "SYSTEM_SDK"):
             content = record.get("content")
             if isinstance(content, str):
                 for tag in ("nowledge_context_bundle", "nowledge_working_memory"):
