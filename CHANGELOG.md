@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.1.13 - 2026-12-24
+
+- Stop re-injecting the startup context bundle on every model call after `/compact`: a completed Nowledge startup message recorded as `SYSTEM_SDK` (as Windows Antigravity does) now counts as recovery, so context is restored once per compaction checkpoint (#53).
+
 ## 0.1.12 - 2026-12-21
 
 - Automatically prepare Cloud Bridge sessions on `SessionStart` via bounded single-shot `bridge session prepare --cloud-only` without requiring `NMEM_AGENT_CONTEXT` (`NMEM_BRIDGE_SESSION_MAILBOX=0` opts out), surfacing validated public contacts and timeout diagnostics (#44).
