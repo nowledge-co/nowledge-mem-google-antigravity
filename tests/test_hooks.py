@@ -1626,7 +1626,7 @@ def test_nmem_gate_allows_mem_fs_write_with_intent(tmp_path, capsys):
     reply = _gate_reply(payload, capsys)
     assert reply["decision"] == "allow"
     # Like other memory writes, an approved write pre-approves later ones; deletes still get force_ask.
-    assert reply["permissionOverrides"] == ["mcp(nowledge-mem/mem_fs)"]
+    assert "permissionOverrides" not in reply
 
 
 @patch("nmem_gate.read_hook_input")
@@ -5193,3 +5193,85 @@ def test_bridge_guide_preserves_native_and_role_delivery_boundaries():
     assert "Native receive uses automatic acceptance" in guide
     assert "opening records a read" in guide
     assert "`recover` with the original reference" in guide
+
+
+def _memory_add_with_transcript(tmp_path, messages):
+    transcript = tmp_path / "transcript.jsonl"
+    transcript.write_text("".join(json.dumps(m) + "\n" for m in messages), encoding="utf-8")
+    return {
+        "toolCall": {"name": "call_mcp_tool", "args": {"ServerName": "nowledge-mem", "ToolName": "memory_add"}},
+        "transcriptPath": str(transcript),
+    }
+
+
+def test_nmem_gate_ignores_save_request_from_an_earlier_turn(tmp_path, capsys):
+    payload = _memory_add_with_transcript(
+        tmp_path,
+        [
+            {"source": "USER_EXPLICIT", "content": "Save this decision"},
+            {"source": "MODEL", "content": "Saved."},
+            {"source": "USER_EXPLICIT", "content": "Now refactor the payout screen"},
+        ],
+    )
+    reply = _gate_reply(payload, capsys)
+    assert reply["decision"] == "ask"
+    assert "permissionOverrides" not in reply
+
+
+def test_nmem_gate_allows_save_request_in_the_latest_turn(tmp_path, capsys):
+    payload = _memory_add_with_transcript(
+        tmp_path,
+        [
+            {"source": "USER_EXPLICIT", "content": "Refactor the payout screen"},
+            {"source": "MODEL", "content": "Done."},
+            {"source": "USER_EXPLICIT", "content": "Please save that as a decision"},
+        ],
+    )
+    reply = _gate_reply(payload, capsys)
+    assert reply["decision"] == "allow"
+
+
+@pytest.mark.parametrize("content", ["Fix the store page layout", "Check nmem for the last decision"])
+def test_nmem_gate_does_not_treat_store_or_nmem_as_save_intent(tmp_path, capsys, content):
+    payload = _memory_add_with_transcript(tmp_path, [{"source": "USER_EXPLICIT", "content": content}])
+    reply = _gate_reply(payload, capsys)
+    assert reply["decision"] == "ask"
+
+
+@pytest.mark.parametrize(
+    ("tool", "arguments", "request_text"),
+    [
+        ("memory_add", {"content": "x"}, "Save this decision"),
+        ("memory_supersede", {"old_id": "a", "new_id": "b"}, "Save this decision"),
+        ("mem_fs", {"command": "write /memories/by-id/x.memory.md --body hi"}, "Save this decision"),
+        ("trigger_memory_catchup", {"horizon": "today"}, "Run memory maintenance"),
+    ],
+)
+def test_nmem_gate_approval_does_not_carry_into_the_next_turn(tmp_path, capsys, tool, arguments, request_text):
+    transcript = tmp_path / "transcript.jsonl"
+    payload = {
+        "toolCall": {
+            "name": "call_mcp_tool",
+            "args": {"ServerName": "nowledge-mem", "ToolName": tool, "Arguments": arguments},
+        },
+        "transcriptPath": str(transcript),
+    }
+    # Hold the catchup cooldown open so the second call reaches the intent check.
+    with (
+        patch("nmem_shared.should_allow_catchup", return_value=(True, "")),
+        patch("nmem_shared.record_catchup_execution") as record,
+    ):
+        transcript.write_text(json.dumps({"source": "USER_EXPLICIT", "content": request_text}) + "\n", encoding="utf-8")
+        requested = _gate_reply(payload, capsys)
+        recorded = record.call_count
+        with transcript.open("a", encoding="utf-8") as f:
+            f.write(json.dumps({"source": "MODEL", "content": "Done."}) + "\n")
+            f.write(json.dumps({"source": "USER_EXPLICIT", "content": "Now refactor the payout screen"}) + "\n")
+        later = _gate_reply(payload, capsys)
+
+    assert requested["decision"] == "allow"
+    # An override may outlive the turn, so the host must never receive one for a write.
+    assert "permissionOverrides" not in requested
+    assert later["decision"] == "ask"
+    assert "permissionOverrides" not in later
+    assert record.call_count == recorded
