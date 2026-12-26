@@ -88,6 +88,39 @@ def is_safe_status_command(cmd_str: str) -> bool:
 MEM_FS_READ_VERBS = {"ls", "cat", "stat", "find", "grep", "recall", "capabilities", "caps"}
 
 
+# Only explicit memory verbs count; bare words such as "store" or "nmem" also
+# appear in ordinary requests ("store page", "check nmem for X").
+MEMORY_WRITE_INTENT = re.compile(
+    r"\b(save|remember|memorize|add to memory|distill|checkpoint|handoff)\b", re.IGNORECASE
+)
+
+
+MAINTENANCE_INTENT = re.compile(
+    r"\b(catch\s*up|catchup|maintenance|rescore|re-score|compact|compaction|decay|health\s*check|memory\s*health)\b",
+    re.IGNORECASE,
+)
+
+
+def latest_user_message_matches(transcript_path, pattern) -> bool:
+    """True when the user's most recent message matches pattern.
+
+    Earlier messages do not count: a request at the start of a conversation must
+    not authorize unrelated memory operations many turns later. Callers must not
+    send permissionOverrides with the approval, because the host may keep an
+    override beyond this turn and skip the check on later calls.
+    """
+    latest = None
+    with open(transcript_path, encoding="utf-8") as f:
+        for line in f:
+            line = line.strip()
+            if not line:
+                continue
+            step = json.loads(line)
+            if step.get("source") == "USER_EXPLICIT":
+                latest = step.get("content") or ""
+    return bool(latest and pattern.search(latest))
+
+
 def mem_fs_verb(arguments) -> str:
     """Return the lowercased verb of a mem_fs command, or "" when it cannot be parsed."""
     command = arguments.get("command") if isinstance(arguments, dict) else None
@@ -153,22 +186,7 @@ def main():
         # Check explicit user intent
         if transcript_path and os.path.exists(transcript_path):
             try:
-                user_authorized = False
-                with open(transcript_path, encoding="utf-8") as f:
-                    for line in f:
-                        line = line.strip()
-                        if not line:
-                            continue
-                        step = json.loads(line)
-                        if step.get("source") == "USER_EXPLICIT":
-                            content = step.get("content") or ""
-                            if re.search(
-                                r"\b(catch\s*up|catchup|maintenance|rescore|re-score|compact|compaction|decay|health\s*check|memory\s*health)\b",
-                                content,
-                                re.IGNORECASE,
-                            ):
-                                user_authorized = True
-                                break
+                user_authorized = latest_user_message_matches(transcript_path, MAINTENANCE_INTENT)
                 if user_authorized:
                     nmem_shared.record_catchup_execution(
                         horizon, conv_id, session_dir=artifact_dir, transcript_path=transcript_path
@@ -177,7 +195,6 @@ def main():
                         {
                             "decision": "allow",
                             "reason": f"Explicit user intent detected for memory maintenance ({sub_tool}) with horizon '{horizon}'.",
-                            "permissionOverrides": [f"mcp(nowledge-mem/{sub_tool})"],
                         }
                     )
                     return
@@ -335,29 +352,12 @@ def main():
         transcript_path = data.get("transcriptPath")
         if transcript_path and os.path.exists(transcript_path):
             try:
-                user_authorized = False
-                with open(transcript_path, encoding="utf-8") as f:
-                    for line in f:
-                        line = line.strip()
-                        if not line:
-                            continue
-                        step = json.loads(line)
-                        if step.get("source") == "USER_EXPLICIT":
-                            content = step.get("content") or ""
-                            # Look for keywords signifying explicit memory commands
-                            if re.search(
-                                r"\b(save|remember|memorize|store|nmem|add to memory|distill|checkpoint|handoff)\b",
-                                content,
-                                re.IGNORECASE,
-                            ):
-                                user_authorized = True
-                                break
+                user_authorized = latest_user_message_matches(transcript_path, MEMORY_WRITE_INTENT)
                 if user_authorized:
                     emit(
                         {
                             "decision": "allow",
-                            "reason": f"Explicit user intent detected for {sub_tool} in recent conversation.",
-                            "permissionOverrides": [f"mcp(nowledge-mem/{sub_tool})"],
+                            "reason": f"Explicit user intent detected for {sub_tool} in the latest message.",
                         }
                     )
                     return
