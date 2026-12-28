@@ -1625,7 +1625,7 @@ def test_nmem_gate_allows_mem_fs_write_with_intent(tmp_path, capsys):
 
     reply = _gate_reply(payload, capsys)
     assert reply["decision"] == "allow"
-    # Like other memory writes, an approved write pre-approves later ones; deletes still get force_ask.
+    # Allow this write without pre-approving later mem_fs calls.
     assert "permissionOverrides" not in reply
 
 
