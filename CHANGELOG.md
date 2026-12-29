@@ -2,6 +2,7 @@
 
 ## 0.1.14 - Unreleased
 
+- Use the shorter `nowledge-mem` plugin name to fit long MCP tools. Rename older installation folders as described in the README. The gate recognizes both legacy and current server names.
 - The `PreToolUse` gate reads only the user's latest message when it decides whether a memory write or maintenance run was requested, and no longer sends `permissionOverrides` with that approval. The words "store" and "nmem" alone no longer count as a save request.
 
 ## 0.1.13 - 2026-12-24

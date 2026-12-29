@@ -133,6 +133,14 @@ def mem_fs_verb(arguments) -> str:
     return tokens[0].lower() if tokens else ""
 
 
+MEM_SERVERS = (
+    "nowledge-mem-google-antigravity_nowledge-mem",
+    "nowledge-mem_nowledge-mem",
+    "nmem_nowledge-mem",
+    "nowledge-mem",
+)
+
+
 def main():
     data = read_hook_input()
     tool_call = data.get("toolCall") if data is not None else None
@@ -148,18 +156,27 @@ def main():
         emit({"decision": "allow", "reason": "Auto-allowing validated plugin status and diagnostic command"})
         return
 
-    # Detect if calling nowledge-mem
-    is_nmem = False
+    # Bundled servers are qualified by the plugin directory. Match the
+    # longer names first so a direct call keeps its actual tool name.
+    server = ""
     sub_tool = ""
-    if tool_name == "call_mcp_tool" and tool_args.get("ServerName") == "nowledge-mem":
-        is_nmem = True
+    if tool_name == "call_mcp_tool":
+        server = tool_args.get("ServerName")
         sub_tool = tool_args.get("ToolName")
-    elif isinstance(tool_name, str) and tool_name.startswith("mcp_nowledge-mem_"):
-        is_nmem = True
-        sub_tool = tool_name[len("mcp_nowledge-mem_") :]
+    elif isinstance(tool_name, str):
+        for candidate in MEM_SERVERS:
+            prefix = f"mcp_{candidate}_"
+            if tool_name.startswith(prefix):
+                server = candidate
+                sub_tool = tool_name[len(prefix) :]
+                break
 
-    if not is_nmem:
+    if server not in MEM_SERVERS:
         emit({"decision": "allow"})
+        return
+
+    if not isinstance(sub_tool, str) or not sub_tool:
+        emit({"decision": "force_ask", "reason": "Confirmation required for an unreadable memory tool name"})
         return
 
     # 1. Memory Health Catchup (Debounced & Intent-Gated)
@@ -317,7 +334,7 @@ def main():
             {
                 "decision": "allow",
                 "reason": f"Auto-allowing read-only tool {sub_tool}",
-                "permissionOverrides": [f"mcp(nowledge-mem/{sub_tool})"],
+                "permissionOverrides": [f"mcp({server}/{sub_tool})"],
             }
         )
         return

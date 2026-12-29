@@ -60,7 +60,7 @@ Place or symlink the plugin folder inside `.agents/plugins/` (or `_agents/plugin
 
 ```bash
 mkdir -p .agents/plugins
-ln -s /path/to/nowledge-mem-google-antigravity .agents/plugins/
+ln -s /path/to/nowledge-mem-google-antigravity .agents/plugins/nowledge-mem
 ```
 
 ### Option 2: Global Level (All workspaces)
@@ -69,7 +69,7 @@ Place or symlink the plugin folder inside `~/.gemini/config/plugins/` in your us
 
 ```bash
 mkdir -p ~/.gemini/config/plugins
-ln -s /path/to/nowledge-mem-google-antigravity ~/.gemini/config/plugins/
+ln -s /path/to/nowledge-mem-google-antigravity ~/.gemini/config/plugins/nowledge-mem
 ```
 
 Alternatively, you can clone the repository directly into your global plugins directory:
@@ -77,6 +77,8 @@ Alternatively, you can clone the repository directly into your global plugins di
 ```bash
 git clone https://github.com/nowledge-co/nowledge-mem-google-antigravity.git ~/.gemini/config/plugins/nowledge-mem
 ```
+
+Use the folder name `nowledge-mem` so the host's 64-character tool name limit leaves room for longer MCP tools. If you installed under `nowledge-mem-google-antigravity`, quit Antigravity and rename that folder or symlink in place to `nowledge-mem` if the destination is free. Keep only one active installation. The MCP server key remains `nowledge-mem`.
 
 Restart Google Antigravity after linking or cloning.
 

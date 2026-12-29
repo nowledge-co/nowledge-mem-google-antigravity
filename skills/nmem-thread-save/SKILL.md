@@ -18,7 +18,7 @@ Use `nmem-save-handoff` instead only when the user wants a lightweight resumable
 ## Workflow
 
 1. Write a concise 1-2 sentence summary.
-2. Locate the plugin's `hooks/session-end.py` script (typically under the workspace `.agents/plugins/nowledge-mem-google-antigravity/` or the global `~/.gemini/config/plugins/nowledge-mem-google-antigravity/` folder).
+2. Locate `hooks/session-end.py` in the active plugin directory. Check `.agents/plugins/nowledge-mem/` in the workspace or `~/.gemini/config/plugins/nowledge-mem/` globally. Older installs may use `nowledge-mem-google-antigravity/` or `nmem/` under the same plugin roots. Run only the active installation's script.
 3. Read the `conversationId` and `transcriptPath` from your active context. The `transcriptPath` is typically `<appDataDir>/brain/<conversation-id>/.system_generated/logs/transcript.jsonl`.
 4. Run the script by passing the metadata as a JSON payload on `stdin`:
    ```bash
