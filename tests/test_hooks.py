@@ -115,6 +115,14 @@ def test_run_nmem_command(mock_run, mock_nmem_command):
     mock_run.assert_called_once()
 
 
+@patch("nmem_shared._extract_overlay_id", return_value="test-layer")
+def test_host_agent_fingerprint_overlay(mock_overlay):
+    fp = nmem_shared.get_host_agent_fingerprint()
+    assert fp.startswith("overlay-")
+    mock_overlay.assert_called_once_with()
+
+
+@patch("nmem_shared._extract_overlay_id", new=lambda: None)
 @patch("uuid.getnode")
 @patch("socket.gethostname")
 def test_host_agent_fingerprint(mock_gethostname, mock_getnode):
