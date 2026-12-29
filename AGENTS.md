@@ -33,8 +33,8 @@ When modifying or adding hook scripts under `hooks/` and configuring them in `ho
   - Pre-invocation, pre-tool, and stop hooks must run quickly (<50ms).
   - In hook scripts, prefer direct HTTP requests to the Nowledge Mem server using python's native `urllib` module rather than spawning `nmem` CLI subprocesses.
 * **Intent-Based Gating & Command Auto-Allowing**: Preserve the auto-allow logic in `hooks/nmem-gate.py`.
-  - It reads `transcript.jsonl` to scan for explicit user intent keywords (`save`, `remember`, `store`, etc.).
-  - Safe memory writes with detected user intent should be auto-allowed (`"decision": "allow"`) to minimize user permission prompts, while destructive edits require a prompt (`"decision": "force_ask"`).
+  - Check the latest explicit user message in `transcript.jsonl` for save intent such as `save` or `remember`. The words `store` and `nmem` alone do not authorize writes.
+  - Test both direct and wrapped calls for the standalone server and every bundled alias in `MEM_SERVERS`. Only the latest user message can authorize a write or maintenance call. Return `allow` without a permission override for that call. The host may still ask for confirmation. Keep `force_ask` for destructive operations.
   - Do not put a tool that can delete data on the read-only list. Classify a tool that both reads and deletes by the operation the server will run, as the gate does for `mem_fs`, and give `force_ask` to a call of such a tool that the gate cannot classify and to a payload the gate cannot read.
   - Memory health catchup (`trigger_memory_catchup`) is debounced (1-hour cooldown / session debounce via `nmem_shared.should_allow_catchup`) to prevent repetitive server-side compaction, and requires explicit user intent keywords (`catch up`, `rescore`, `decay`, `compaction`, `maintenance`) to auto-allow.
   - Under `PreToolUse` in `hooks.json`, the `run_command` tool is monitored. Auto-approve specific commands (such as the native status script `nmem_status.py`, `nmem status`, and `nmem tasks`) to bypass command confirmation prompts and provide a premium, prompt-free UX.
