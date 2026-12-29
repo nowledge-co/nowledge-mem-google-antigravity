@@ -108,7 +108,10 @@ async function main() {
       }
     } catch (e) {}
   }
-  if (manifest.name !== pluginDirName && pluginDirName !== 'nmem' && pluginDirName !== 'nowledge-mem' && !isWorktree) {
+  // The repository and archive retain the original name. The short install
+  // name leaves room for namespaced MCP tools within the host's 64 characters.
+  const legacyCheckout = manifest.name === 'nowledge-mem' && pluginDirName === 'nowledge-mem-google-antigravity';
+  if (!legacyCheckout && manifest.name !== pluginDirName && pluginDirName !== 'nmem' && pluginDirName !== 'nowledge-mem' && !isWorktree) {
     fail(`manifest.name (${manifest.name}) must match directory name (or be "nmem", "nowledge-mem", or a git worktree), but got "${pluginDirName}"`);
   }
 

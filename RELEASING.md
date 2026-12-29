@@ -80,8 +80,8 @@ For the first public release, use:
 ## Installation After Release
 
 Once the tagged GitHub Release exists, users can download the release archive and install it locally:
-- Extract it to `<workspace-root>/.agents/plugins/nowledge-mem-google-antigravity/`
-- Or globally to `~/.gemini/config/plugins/nowledge-mem-google-antigravity/`
+- Extract it to `<workspace-root>/.agents/plugins/nowledge-mem/`
+- Or globally to `~/.gemini/config/plugins/nowledge-mem/`
 
 ## Release Checklist
 

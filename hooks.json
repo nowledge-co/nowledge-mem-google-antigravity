@@ -23,7 +23,7 @@
     ],
     "PreToolUse": [
       {
-        "matcher": "call_mcp_tool|mcp_nowledge-mem_.*|run_command",
+        "matcher": "call_mcp_tool|mcp_nowledge-mem_.*|mcp_nowledge-mem-google-antigravity_nowledge-mem_.*|mcp_nmem_nowledge-mem_.*|run_command",
         "hooks": [
           {
             "type": "command",
@@ -35,7 +35,7 @@
     ],
     "PostToolUse": [
       {
-        "matcher": "call_mcp_tool|mcp_nowledge-mem_.*|write_to_file|replace_file_content|multi_replace_file_content",
+        "matcher": "call_mcp_tool|mcp_nowledge-mem_.*|mcp_nowledge-mem-google-antigravity_nowledge-mem_.*|mcp_nmem_nowledge-mem_.*|write_to_file|replace_file_content|multi_replace_file_content",
         "hooks": [
           {
             "type": "command",

@@ -2,6 +2,7 @@ import importlib.util
 import io
 import json
 import os
+import re
 import shlex
 import shutil
 import subprocess
@@ -5246,6 +5247,55 @@ def test_nmem_gate_does_not_treat_store_or_nmem_as_save_intent(tmp_path, capsys,
     assert reply["decision"] == "ask"
 
 
+@pytest.fixture(
+    params=[
+        "nowledge-mem",
+        "nowledge-mem_nowledge-mem",
+        "nowledge-mem-google-antigravity_nowledge-mem",
+        "nmem_nowledge-mem",
+    ]
+)
+def mem_server(request):
+    return request.param
+
+
+@pytest.fixture(params=["direct", "wrapped"])
+def mem_call(request, mem_server):
+    matcher = json.loads((PLUGIN_ROOT / "hooks.json").read_text())["nowledge-mem-hooks"]["PreToolUse"][0]["matcher"]
+
+    def build(tool, arguments):
+        if request.param == "direct":
+            call = {"name": f"mcp_{mem_server}_{tool}", "args": arguments}
+        else:
+            args = {"ServerName": mem_server, "ToolName": tool, "Arguments": arguments}
+            call = {"name": "call_mcp_tool", "args": args}
+        assert re.fullmatch(matcher, call["name"])
+        return call
+
+    return build
+
+
+def test_nmem_gate_scopes_bundled_permissions(mem_server, mem_call, capsys):
+    read = _gate_reply({"toolCall": mem_call("memory_search", {})}, capsys)
+    assert read["permissionOverrides"] == [f"mcp({mem_server}/memory_search)"]
+    delete = _gate_reply({"toolCall": mem_call("memory_delete", {})}, capsys)
+    assert delete["decision"] == "force_ask"
+    assert "permissionOverrides" not in delete
+
+
+def test_bundled_mcp_tool_name_budget():
+    name = json.loads((PLUGIN_ROOT / "plugin.json").read_text())["name"]
+    assert name == "nowledge-mem"
+    assert f"{name}_nowledge-mem" in nmem_gate.MEM_SERVERS
+    for tool in (
+        "memory_supersede",
+        "trigger_memory_catchup",
+        "propose_skill_improvement",
+        "compute_subgraph_pagerank",
+    ):
+        assert len(f"mcp_{name}_nowledge-mem_{tool}") <= 64
+
+
 @pytest.mark.parametrize(
     ("tool", "arguments", "request_text"),
     [
@@ -5255,15 +5305,11 @@ def test_nmem_gate_does_not_treat_store_or_nmem_as_save_intent(tmp_path, capsys,
         ("trigger_memory_catchup", {"horizon": "today"}, "Run memory maintenance"),
     ],
 )
-def test_nmem_gate_approval_does_not_carry_into_the_next_turn(tmp_path, capsys, tool, arguments, request_text):
+def test_nmem_gate_approval_does_not_carry_into_the_next_turn(
+    tmp_path, capsys, tool, arguments, request_text, mem_call
+):
     transcript = tmp_path / "transcript.jsonl"
-    payload = {
-        "toolCall": {
-            "name": "call_mcp_tool",
-            "args": {"ServerName": "nowledge-mem", "ToolName": tool, "Arguments": arguments},
-        },
-        "transcriptPath": str(transcript),
-    }
+    payload = {"toolCall": mem_call(tool, arguments), "transcriptPath": str(transcript)}
     # Hold the catchup cooldown open so the second call reaches the intent check.
     with (
         patch("nmem_shared.should_allow_catchup", return_value=(True, "")),
