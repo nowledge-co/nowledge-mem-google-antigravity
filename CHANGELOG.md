@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.1.14 - Unreleased
+
+- The `PreToolUse` gate reads only the user's latest message when it decides whether a memory write or maintenance run was requested, and no longer sends `permissionOverrides` with that approval. The words "store" and "nmem" alone no longer count as a save request.
+
 ## 0.1.13 - 2026-12-24
 
 - Stop re-injecting the startup context bundle on every model call after `/compact`: a completed Nowledge startup message recorded as `SYSTEM_SDK` (as Windows Antigravity does) now counts as recovery, so context is restored once per compaction checkpoint (#53).
